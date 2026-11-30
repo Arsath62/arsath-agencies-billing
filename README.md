@@ -3,9 +3,16 @@
 Offline-first billing PWA for **Arsath Agencies** — one `index.html`, one `app.js`,
 one `app.css`, installable on Android / iPhone, works with no network.
 
-**Version 5.4** — box & sheet billing (1 box = 20 sheets = 280 packets), a sheet
-price you can type on each bill, latest-purchase cost for new bills, and a
-safe, reversible conversion for old stock recorded in boxes.
+**Version 5.5** — the packing sheet is rebuilt the way a box is actually
+opened: **row 1 is the pack you buy** (box / bag) and how many packets are in
+it, each row below says what it is **counted in**. The form writes the packing
+back in plain words as you type (*1 box = 12 sheets = 120 packets*), turns the
+exact wrong field red, and will not save a packing it cannot work out. A
+purchase and a bill now open on the **box or bag**, never on the packet — and
+the sheet count can still be changed per batch on the line.
+
+Carried over from 5.4: a sheet price you can type on each bill, latest-purchase
+cost for new bills, and a safe, reversible conversion for old stock.
 
 ## Use it
 

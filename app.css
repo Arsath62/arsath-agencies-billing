@@ -2038,3 +2038,22 @@ html[data-dark="1"] .check-row{background:var(--surface)}
 /* v5.4.1 — the per-batch pack count is a real field, not a footnote */
 .pack-batch{font-size:10.5px;line-height:1.45;color:var(--muted);font-weight:700;margin-top:2px}
 .pack-batch b{color:var(--navy)}
+
+/* v5.4.2 — the packing form explains itself, and marks the field that is wrong */
+.pack-chain{margin-top:2px}
+.pack-problem{display:inline-flex;gap:6px;align-items:flex-start;color:var(--danger-ink);font-weight:800}
+.pack-problem svg{width:13px;height:13px;flex:0 0 13px;margin-top:1px;stroke-width:2.4}
+.pack-fill{font-size:11px;line-height:1.5}
+.pack-def input.bad,.pack-def select.bad{border-color:var(--danger);background:var(--tint-bad);
+  box-shadow:0 0 0 3px rgba(239,68,68,.12)}
+.pack-def .field label{white-space:normal;line-height:1.25}
+
+/* the packing rows are three columns, full width, on a phone */
+.pack-def{grid-template-columns:1.1fr .85fr 1.05fr;gap:8px}
+.pack-def .field{min-width:0}
+.pack-def .field-of{display:flex;flex-direction:column;gap:6px}
+.pack-def .field-of label{margin-bottom:-2px}
+@media (max-width:400px){
+  .pack-def{grid-template-columns:1fr 1fr;gap:8px}
+  .pack-def .field-of{grid-column:1 / -1}
+}

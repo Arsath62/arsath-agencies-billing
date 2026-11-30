@@ -102,8 +102,8 @@ section('1. Box & sheet packing — 1 box = 20 sheets = 280 packets');
   const L = A.packLevels(p);
   eq(A.packBaseSize(L.sheet), 20, 'sheet holds 20 packets');
   eq(A.packBaseSize(L.box), 400, 'box holds 400 packets (20 sheets × 20)');
-  ok(A.packingSummary(p).indexOf('box = 20 sheet = 400 packet') >= 0,
-    'summary reads the whole chain "box = 20 sheet = 400 packet"', A.packingSummary(p));
+  ok(A.packingSummary(p).indexOf('box = 20 sheets = 400 packets') >= 0,
+    'summary reads the whole chain in plain plurals "box = 20 sheets = 400 packets"', A.packingSummary(p));
   eq(A.convertQty(5, 20, 400), 0.25, '5 sheets converts to 0.25 box');
   eq(A.convertQty(400, 1, 400), 1, '400 packets is exactly 1 box');
 
@@ -129,7 +129,7 @@ section('2. Buying as boxes adds the right packets; selling as boxes removes the
   eq(line.qty, 400, 'stored bill line quantity is in packets');
   eq(line.packQty, 1, 'stored bill line remembers it was 1 box');
   eq(line.packBase, 400, 'stored bill line remembers a box is 400 packets');
-  ok(A.packLinePdf(line) === '1 box x20 sheets of 20 packets = 400 packet',
+  ok(A.packLinePdf(line) === '1 box x20 sheets of 20 packets = 400 packets',
     'PDF line names the box contents and the packet total', A.packLinePdf(line));
   ok(A.packLineShort(line).indexOf('1 box × 20 sheet') === 0, 'on-screen line keeps the owner\'s words', A.packLineShort(line));
 }
@@ -303,14 +303,14 @@ section('7. Repeat bill, favourites, recent party prices, quick buttons, checks'
 
   /* quick box/sheet buttons switch units without changing the goods */
   const it = A.blankItem('p-chips', {});
-  eq(it.unitKey, 'pk-sheet', 'a packed product opens on its sheet');
-  eq(it.qty, 20, 'one sheet pre-fills 20 packets');
-  A.switchLineUnit(it, 'pk-box');
-  eq(it.qty, 20, 'switching sheet -> box keeps the goods count (20 packets)');
-  eq(it.packQty, 0.05, 'which is 0.05 of a box');
-  eq(it.packRate, 34000, 'the box price is the sheet price (1,700) × 20 sheets');
+  eq(it.unitKey, 'pk-box', 'a packed product opens on the pack it is sold in (box)');
+  eq(it.qty, 400, 'one box pre-fills 400 packets');
+  A.switchLineUnit(it, 'pk-sheet');
+  eq(it.qty, 400, 'switching box -> sheet keeps the goods count (400 packets)');
+  eq(it.packQty, 20, 'which is 20 sheets');
+  eq(it.packRate, 1700, 'the sheet price is 85 × 20');
   A.switchLineUnit(it, 'base');
-  eq(it.qty, 20, 'switching to packets keeps 20 packets');
+  eq(it.qty, 400, 'switching to packets keeps 400 packets');
   eq(it.rate, 85, 'the packet rate is the default rate');
 
   /* bill checks catch the money-losing mistakes */
@@ -414,7 +414,7 @@ section('11. A box defined as N sheets stays in step with the sheet');
   const L = A.packLevels(A.db.products[0]);
   eq(A.packBaseSize(L.box), 280, '1 box = 20 sheets of 14 = 280 packets');
   eq(A.packBaseSize(L.sheet), 14, '1 sheet = 14 packets');
-  ok(A.packingSummary(A.db.products[0]).indexOf('box = 20 sheet = 280 packet') >= 0,
+  ok(A.packingSummary(A.db.products[0]).indexOf('box = 20 sheets = 280 packets') >= 0,
     'the product spells out the whole chain', A.packingSummary(A.db.products[0]));
 
   /* the chain is derived, so shrinking the sheet shrinks the box */
@@ -476,7 +476,7 @@ section('13. A box conversion can be reversed');
 /* =============================================================== 14. TYPING PAST A BOX
    Counting 25 sheets when a box holds 20 must become "1.25 boxes" without
    changing a single paisa of the bill. */
-section('14. Typing more sheets than one box switches to boxes, money unchanged');
+section('14. The unit you pick is the unit you mean, money unchanged');
 {
   const { ARSATH: A } = loadApp({ seed: seedWithChips() });
   const p = A.db.products[0];
@@ -493,19 +493,18 @@ section('14. Typing more sheets than one box switches to boxes, money unchanged'
   eq(it.packQty, 5, '5 sheets stays 5 sheets');
   eq(A.calcLine(it.qty, it.rate, it.gst, it.cost).taxable, 5500, '5 sheets cost 5,500');
 
-  A.handlePackInput(it, 'qty', 25);              /* more than one box of 20 */
-  eq(it.packName, 'box', 'the line switched to boxes');
-  eq(it.packQty, 1.25, '25 sheets is 1.25 boxes — no part box is lost');
-  eq(it.qty, 350, '1.25 boxes is 350 packets');
-  eq(it.packRate, 22000, 'the box price is 20 × the typed sheet price');
+  A.handlePackInput(it, 'qty', 25);              /* 25 sheets, on a sheet line */
+  eq(it.packName, 'sheet', 'the line stays in sheets — no silent unit switch');
+  eq(it.packQty, 25, '25 means 25 sheets');
+  eq(it.qty, 350, '25 sheets of 14 is 350 packets');
   eq(A.calcLine(it.qty, it.rate, it.gst, it.cost).taxable, 27500,
     '25 sheets at 1,100 is still exactly 27,500');
 
-  /* once the line is in boxes, a smaller number means boxes too */
-  A.handlePackInput(it, 'qty', 3);
-  eq(it.packName, 'box', 'a smaller number is read in the unit now on the line');
-  eq(it.qty, 840, '3 boxes = 840 packets');
-  ok(it.packQtyKind === '', 'the auto mark is cleared when the owner types again');
+  /* a part box stays a part box */
+  A.switchLineUnit(it, 'pk-box');
+  A.handlePackInput(it, 'qty', 2.5);
+  eq(it.packName, 'box', 'still boxes');
+  eq(it.qty, 700, '2.5 boxes of 280 is 700 packets');
 }
 
 /* =============================================================== 15. BATCH SIZES
@@ -527,7 +526,7 @@ section('15. A batch with a different sheet size is handled on the line');
   eq(it.packBase, 12, 'one sheet is 12 packets');
   A.handlePackInput(it, 'qty', 5);
   eq(it.qty, 60, '5 sheets of 12 is 60 packets');
-  eq(A.packLinePdf(it), '5 sheets x12 packets = 60 packet', 'the bill says 12 packets a sheet');
+  eq(A.packLinePdf(it), '5 sheets x12 packets = 60 packets', 'the bill says 12 packets a sheet');
 
   /* a BOX line: the same field means sheets per box */
   const b = A.blankItem('p-chips', { customer: null });
@@ -540,14 +539,33 @@ section('15. A batch with a different sheet size is handled on the line');
   /* money survives a batch change, and a part box keeps its price per packet */
   const c = A.blankItem('p-chips', { customer: null });
   A.switchLineUnit(c, 'pk-sheet');
+  A.handlePackInput(c, 'packSize', 10);               /* this batch: 10 a sheet */
+  c.packQty = 1;                                      /* one sheet on the line */
   c.packRate = 1100; c.packPriceEdited = true; A.recomputePackLine(c);
-  A.handlePackInput(c, 'packSize', 10);               /* 10 a sheet, ₹1,100 a sheet */
   const money10 = A.calcLine(c.qty, c.rate, c.gst, c.cost).taxable;
   eq(money10, 1100, 'one 10-packet sheet at 1,100 is still 1,100');
-  A.handlePackInput(c, 'qty', 21);                    /* past one box of 20 sheets */
-  eq(c.packQty, 1.05, '21 sheets of 10 is 1.05 boxes');
-  eq(c.qty, 210, '1.05 boxes of 200 packets is 210 packets');
+  A.handlePackInput(c, 'qty', 21);                    /* 21 sheets, still sheets */
+  eq(c.packQty, 21, '21 means 21 sheets');
+  eq(c.qty, 210, '21 sheets of 10 is 210 packets');
   eq(A.calcLine(c.qty, c.rate, c.gst, c.cost).taxable, 23100, '21 sheets at 1,100 is exactly 23,100');
+  /* switching to the BOX tile keeps the price per packet, and the box on a
+     batch line is built from that batch (the size field then means "sheets per
+     box", which is the only thing left to say) */
+  const moneyBeforeSwitch = A.calcLine(c.qty, c.rate, c.gst, c.cost).taxable;
+  A.switchLineUnit(c, 'pk-box');
+  eq(c.packBase, 200, 'the box on this line is 20 sheets of the batch\'s 10');
+  eq(c.qty, 210, 'the goods on the line are still 210 packets');
+  eq(A.calcLine(c.qty, c.rate, c.gst, c.cost).taxable, moneyBeforeSwitch,
+    'and the line still totals 23,100 at 110 per packet');
+  A.handlePackInput(c, 'packSize', 21);               /* this batch: 21 sheets a box */
+  eq(c.packBase, 210, '21 sheets of this batch\'s 10 = a 210-packet box');
+  eq(c.packSize, 21, 'the box now says 21 sheets');
+  A.handlePackInput(c, 'qty', 1);
+  eq(c.qty, 210, 'one such box is exactly 210 packets');
+  eq(c.rate, 110, 'and the price per packet has not moved');
+  A.handlePackInput(c, 'qty', 1.05);
+  eq(c.packQty, 1.05, 'a part box stays a part box');
+  eq(c.qty, 220.5, '1.05 boxes of 210 packets is 220.5 packets');
 }
 
 /* =============================================================== 16. THE BOX-STOCK QUESTION
@@ -580,6 +598,110 @@ section('16. "Was this stock counted in boxes?" is asked once and answered once'
   eq(res.after, before, 'the no-change answer leaves stock alone');
   eq(A.legacyStockCandidates().length, 0, 'and it is remembered');
   eq(A.stockMultiplierFlag(p2), null, 'no banner after a no-change answer');
+}
+
+/* =============================================================== 17. THE FORM YOU TYPE INTO
+   The packing sheet must catch the mistakes a busy counter really makes —
+   before they cost a month of wrong stock. */
+section('17. The packing form catches mistakes before they are saved');
+{
+  const { ARSATH: A } = loadApp({ seed: seedWithChips() });
+  const problems = (rows, base) => A.packRowProblems(
+    rows.map((r, i) => Object.assign({ row:i, rateRaw:'' }, r)), base || 'packet');
+
+  eq(problems([{ name:'sheet', size:10, ofName:'' }, { name:'box', size:12, ofName:'sheet' }]).length, 0,
+    'a plain "12 sheets of 10" is accepted');
+  eq(problems([{ name:'bag', size:20, ofName:'' }]).length, 0,
+    'a single bag of 20 packets is accepted');
+
+  const noCount = problems([{ name:'box', size:'', ofName:'' }]);
+  ok(noCount.length === 1 && /how many packets are in one box/.test(noCount[0].msg),
+    'a pack with no count is rejected in plain words', noCount[0] && noCount[0].msg);
+
+  const typo = problems([{ name:'box', size:12, ofName:'sheat' }]).map((p) => p.msg).join(' | ');
+  ok(/not one of your packs/.test(typo), 'a typo in "counted in" is caught', typo);
+
+  const loop = problems([{ name:'box', size:12, ofName:'sheet' }, { name:'sheet', size:10, ofName:'box' }]);
+  ok(loop.some((p) => /counted in each other/.test(p.msg)), 'two packs counted in each other are caught',
+    loop.map((p) => p.msg).join(' | '));
+  ok(problems([{ name:'box', size:4, ofName:'box' }]).some((p) => /cannot be counted in itself/.test(p.msg)),
+    'a pack counted in itself is caught');
+
+  ok(problems([{ name:'box', size:12, ofName:'' }, { name:'Box', size:10, ofName:'' }])
+    .some((p) => /Two packs are called/.test(p.msg)), 'duplicate pack names are caught');
+}
+
+/* =============================================================== 18. BUYING IN A BOX
+   What the shop does every day: a purchase line that is already "1 box",
+   and a bill line that is already "1 box", for any packing at all. */
+section('18. A purchase and a bill start in the pack you actually buy');
+{
+  for (const c of [
+    { label:'12 sheets x 10 packets', sheet:10, perBox:12, packets:120 },
+    { label:'14 sheets x 14 packets', sheet:14, perBox:14, packets:196 },
+    { label:'24 covers x 5 packets',  sheet:5,  perBox:24, packets:120 }
+  ]) {
+    const { ARSATH: A } = loadApp({ seed: seedWithChips() });
+    const p = A.db.products[0];
+    p.packs = [
+      { id:'pk-sheet', name:'sheet', size:c.sheet, baseSize:c.sheet },
+      { id:'pk-box', name:'box', size:c.perBox, of:{ name:'sheet', size:c.sheet }, baseSize:c.packets }
+    ];
+    const pu = A.blankPuItem('p-chips');
+    eq(pu.packName, 'box', c.label + ': the purchase line is a box');
+    eq(pu.packQty, 1, c.label + ': with one box typed in');
+    eq(pu.qty, c.packets, c.label + ': which is ' + c.packets + ' packets');
+    const billLine = A.blankItem('p-chips', {});
+    eq(billLine.packName, 'box', c.label + ': the bill line is a box too');
+    eq(billLine.qty, c.packets, c.label + ': and carries the whole box');
+
+    /* the price the supplier quotes is for the BOX, and the cost per packet follows */
+    const line = A.blankPuItem('p-chips');
+    A.handlePackInput(line, 'qty', 3);
+    A.handlePackInput(line, 'rate', c.packets * 8);
+    eq(line.qty, c.packets * 3, c.label + ': 3 boxes = ' + (c.packets * 3) + ' packets');
+    eq(line.rate, 8, c.label + ': the per-packet cost is exact');
+    eq(A.calcLine(line.qty, line.rate, line.gst, 0).taxable, c.packets * 3 * 8,
+      c.label + ': and the line total matches the supplier invoice');
+  }
+}
+
+/* =============================================================== 19. THE FORM ON SCREEN
+   The Add Product sheet is the only place packing is set, so it must offer the
+   next row's "counted in" while the owner is still typing — a half-typed
+   product has no saved packs to choose from. */
+section('19. The packing form can be filled in from top to bottom');
+{
+  const { ARSATH: A, win } = loadApp({ seed: seedWithChips() });
+  const html = (packs) => win.productPacksHtml({ unit:'packet', packs });
+
+  const empty = html([]);
+  ok(empty.indexOf('data-pk="1" data-pkf="of"') >= 0,
+    'row 2 has a "counted in" list even before anything is saved');
+  ok(empty.indexOf('data-pk="0" data-pkf="of"') < 0,
+    'row 1 has no "counted in" list — nothing is above it');
+
+  const named = html([{ name:'box', size:12, baseSize:12 }]);
+  const row2 = named.slice(named.indexOf('data-pk="1" data-pkf="of"'));
+  ok(/<option value="box">boxes<\/option>/.test(row2.slice(0, 400)),
+    'once row 1 is named, row 2 can say it holds boxes', row2.slice(0, 200));
+
+  ok(named.indexOf('<label></label>') < 0, 'no unlabelled empty fields are rendered');
+  ok(/data-pkf="size"[^>]*placeholder/.test(named), 'every count field carries a placeholder');
+
+  /* an empty row in the middle must not shift which field is marked wrong */
+  const { ARSATH: B } = loadApp({ seed: seedWithChips() });
+  const rows = [{ row:0, name:'sheet', size:10, ofName:'' }, { row:2, name:'box', size:12, ofName:'sheet' }];
+  const probs = B.packRowProblems(rows, 'packet');
+  eq(probs.length, 0, 'a gap between rows does not invent problems');
+
+  /* the sentences the owner reads must be grammatical */
+  eq(A.packingSummary({ unit:'packet', packs:[
+    { name:'sheet', size:10, baseSize:10 },
+    { name:'box', size:12, of:{ name:'sheet', size:10 }, baseSize:120 }] }),
+    'sheet = 10 packets · box = 12 sheets = 120 packets', 'the summary reads as plain English');
+  eq(A.packingSummary({ unit:'packet', packs:[{ name:'box', size:1, of:{ name:'sheet', size:14 }, baseSize:14 }] }),
+    'box = 1 sheet = 14 packets', 'a box of one sheet is singular');
 }
 
 /* ================================================================= summary */

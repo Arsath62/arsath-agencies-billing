@@ -18,23 +18,45 @@ count the **base unit** (packet), so nothing double-counts.
 
 ## STEP 1 — Tell the app how the product is packed (one time)
 
-**More → My Products → ✏️ Edit → Packing — sheets / boxes**
+**More → My Products → ✏️ Edit → Packing — buy & sell in packs**
+
+Copy the carton, one row at a time. **Row 1 is the pack you buy and how many packets are inside it.**
+Each row below is another pack, and you say what it is **counted in**.
 
 | Field | Value for Chips 280pks |
 |---|---|
 | Unit (base) | `packet` |
 | Selling Rate ₹ | `85` per packet |
 | Cost Price ₹ | `70` per packet |
-| Pack row 1 | name `sheet` · **packet per pack** `14` · price *(blank = 85 × 14 = ₹1,190)* |
-| Pack row 2 | name `box` · how many per pack `20` · **counted in** `sheets` · price *(blank = 1,190 × 20 = ₹23,800)* |
+| Row 1 | name `sheet` · **packets in one sheet** `14` · price *(blank = 85 × 14 = ₹1,190)* |
+| Row 2 | name `box` · **packets in one box** `20` · **counted in** `sheets` |
 
-The packing line under the product name then reads **`1 box = 20 sheet = 280 packet`**.
+As you type, a line under the rows says what you are telling the app, in the same words as the box:
 
-* **counted in** is the new control. Leave it as *packets* for a flat pack (a carton of 24
-  packets); pick **sheets** to chain a box to a sheet.
+```
+1 sheet = 14 packets
+1 box = 20 sheets = 280 packets
+```
+
+The packing line under the product name then reads **`sheet = 14 packets · box = 20 sheets = 280 packets`**.
+
+**The form will not save a packing it cannot work out.** The wrong field turns red, the reason is
+written in plain words, and the sheet scrolls to it:
+
+| What you did | What it says |
+|---|---|
+| Row 1 has no name | *Give this pack a name (packet / box / sheet).* |
+| A count is blank | *Say how many packets are in one box.* |
+| Two rows share a name | *Two packs are called “box”. Give them different names.* |
+| A row points at a pack that is not listed | *“sheat” is not one of your packs.* |
+| Two packs point at each other | *These packs are counted in each other, so the app can never work out the packets.* |
+
+* **counted in** is what makes a box a box. It only offers the packs **named above that row**, so a
+  loop is hard to make and is caught if you make one anyway.
 * Leave **Price / pack** blank and the app uses *per-packet rate × pack size*. Type a number and
   **that pack has its own price** — a box can be cheaper than 20 sheets at list price.
-* Up to four rows: `sheet → box → carton → pallet` if you ever need it.
+* Only the rows you have filled in are shown, plus one spare. Name the spare and it becomes the
+  next pack (up to four: `sheet → box → carton → pallet`).
 
 > 💡 **More → Box & sheet setup** opens the same packing sheet from presets
 > (*Chips 280 pks — 1 box = 20 sheets of 14 packets*, a 20×20 box, a 12-sheet box…), and can apply
