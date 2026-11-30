@@ -702,6 +702,29 @@ section('19. The packing form can be filled in from top to bottom');
     'sheet = 10 packets · box = 12 sheets = 120 packets', 'the summary reads as plain English');
   eq(A.packingSummary({ unit:'packet', packs:[{ name:'box', size:1, of:{ name:'sheet', size:14 }, baseSize:14 }] }),
     'box = 1 sheet = 14 packets', 'a box of one sheet is singular');
+
+  /* the labels must follow the row, live: "packets in one sheet", then
+     "sheets in one box" once the box says it counts sheets */
+  eq(A.packSizeLabel({ name:'sheet' }, 'packet'), 'packets in one sheet',
+    'row 1 counts packets');
+  eq(A.packSizeLabel({ name:'box', of:{ name:'sheet' } }, 'packet'), 'sheets in one box',
+    'a box counted in sheets says so in its own label');
+  eq(A.packSizeLabel({ name:'sheet', of:{ name:'box' } }, 'packet'), 'boxes in one sheet',
+    'and it follows the owner if he points a row somewhere else');
+
+  /* a row that points at a pack which is not above it must not be described as
+     a pack of one — that produced "1 sheet = 10 boxes" */
+  /* a box named first, then a "sheet" of 10 pointed at it: the form must refuse
+     it, because a sheet cannot hold ten boxes */
+  const backwardsProblems = A.packRowProblems([{ row:0, name:'box', size:12, ofName:'' },
+                                               { row:1, name:'sheet', size:10, ofName:'box' }], 'packet');
+  ok(backwardsProblems.length > 0,
+    'a sheet pointed at a box above it is refused', backwardsProblems.map((p) => p.msg).join(' | '));
+  ok(/hold more than one box/.test(backwardsProblems[0].msg),
+    'and the reason says a sheet cannot hold ten boxes', backwardsProblems[0].msg);
+  eq(A.packRowProblems([{ row:0, name:'sheet', size:10, ofName:'' },
+                        { row:1, name:'box', size:12, ofName:'sheet' }], 'packet').length, 0,
+    'the same packing written in the right order is accepted');
 }
 
 /* ================================================================= summary */

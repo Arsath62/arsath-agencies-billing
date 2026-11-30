@@ -20,8 +20,8 @@ count the **base unit** (packet), so nothing double-counts.
 
 **More → My Products → ✏️ Edit → Packing — buy & sell in packs**
 
-Copy the carton, one row at a time. **Row 1 is the pack you buy and how many packets are inside it.**
-Each row below is another pack, and you say what it is **counted in**.
+Go from the **smallest pack outwards**: the sheet first, then the box that holds it.
+Each row below says what it is **counted in** — the pack above it.
 
 | Field | Value for Chips 280pks |
 |---|---|
@@ -29,7 +29,7 @@ Each row below is another pack, and you say what it is **counted in**.
 | Selling Rate ₹ | `85` per packet |
 | Cost Price ₹ | `70` per packet |
 | Row 1 | name `sheet` · **packets in one sheet** `14` · price *(blank = 85 × 14 = ₹1,190)* |
-| Row 2 | name `box` · **packets in one box** `20` · **counted in** `sheets` |
+| Row 2 | name `box` · **sheets in one box** `20` · **counted in** `sheets` |
 
 As you type, a line under the rows says what you are telling the app, in the same words as the box:
 
@@ -50,9 +50,11 @@ written in plain words, and the sheet scrolls to it:
 | Two rows share a name | *Two packs are called “box”. Give them different names.* |
 | A row points at a pack that is not listed | *“sheat” is not one of your packs.* |
 | Two packs point at each other | *These packs are counted in each other, so the app can never work out the packets.* |
+| The box is written above the sheet | *A sheet has to hold more than one box: 10 boxes makes a smaller pack, not a bigger one.* |
 
-* **counted in** is what makes a box a box. It only offers the packs **named above that row**, so a
-  loop is hard to make and is caught if you make one anyway.
+* **counted in** is what makes a box a box. It only offers the packs **named above that row**, and it
+  assumes the pack directly above by default — a box holds sheets. Point it somewhere else if your
+  carton is different; a loop, or a pack pointing at a bigger pack, is caught before saving.
 * Leave **Price / pack** blank and the app uses *per-packet rate × pack size*. Type a number and
   **that pack has its own price** — a box can be cheaper than 20 sheets at list price.
 * Only the rows you have filled in are shown, plus one spare. Name the spare and it becomes the

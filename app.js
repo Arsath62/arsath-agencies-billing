@@ -1032,21 +1032,37 @@ function packChain(p) {
   const units = packUnits(p).filter((u) => !u.isBase);
   if (!units.length) return null;
   const base = String((p && p.unit) || 'pcs');
-  /* ROW ORDER, not size: row 2 is defined as "N of row 1", so a big box can be
-     written first only if the thing inside it is defined first. */
-  const ordered = units;
+  /* ROW ORDER, not size: a row says "N of the pack above me", so the pack that
+     is held has to be described before the pack that holds it. */
   const seen = [];
   const lines = [];
-  ordered.forEach((u) => {
-    /* walk down the `of` chain to the pack it actually counts */
+  units.forEach((u) => {
     const ofName = u.of && u.of.name ? String(u.of.name) : '';
-    const inner = seen.filter((q) => q.name.toLowerCase() === ofName.toLowerCase())[0]
-      || (ofName ? null : { name:base, size:1, base:1 });
-    const innerSize = inner ? (num(inner.baseSize) > 0 ? num(inner.baseSize) : num(inner.size)) : 0;
-    const per = innerSize > 0 ? r2(packBaseSize(u) / innerSize) : packBaseSize(u);
-    lines.push({ unit:u, name:String(u.name), per:num(per),
-      of: inner ? String(inner.name) : base, baseSize:packBaseSize(u) });
-    seen.push({ name:String(u.name), size:num(u.size), baseSize:packBaseSize(u) });
+    /* the pack this row is counted in. No `of` means base units. A row can
+       point at a pack that is not above it yet (the owner picked "counted in"
+       before naming the row) — that is an unfinished row, not a pack of 1. */
+    const inner = ofName
+      ? (seen.filter((q) => q.name.toLowerCase() === ofName.toLowerCase())[0] || null)
+      : { name:base, baseSize:1 };
+    if (!inner) return;
+    /* what the inner pack holds, in base units */
+    const innerSize = num(inner.baseSize) > 0 ? num(inner.baseSize) : 1;
+    const ownSize = num(u.size) > 0 ? num(u.size) : 0;
+    const thisBase = ownSize > 0 ? r2(ownSize * innerSize) : packBaseSize(u);
+    /* Compare CONTENts: a box holding 12 sheets (120 packets) is bigger than a
+       sheet (10 packets). Only a row that genuinely holds more than the pack it
+       is counted in can be described as "1 box = 12 sheets"; otherwise keep the
+       sentence honest and let packRowProblems() explain the mistake. */
+    const ownBase = ownSize > 0 ? r2(ownSize * innerSize) : packBaseSize(u);
+    /* counted in base units: always describable. Counted in another pack: only
+       when this pack really holds more than one of them. */
+    const bigger = !ofName ? true : (ownSize > 0 && ownSize > 1);
+    const per = bigger ? (ownSize || thisBase / innerSize) : ownBase;
+    const lineBase = bigger || !ofName ? thisBase : ownBase;
+    const ofLabel = bigger || !ofName ? String(inner.name) : pluralPack(base);
+    lines.push({ unit:u, name:String(u.name), per:num(per), of:ofLabel,
+      baseSize:lineBase, wrongWay:!!ofName && !bigger });
+    seen.push({ name:String(u.name), size:ownSize, baseSize:lineBase });
   });
   return { base, lines };
 }
@@ -2388,9 +2404,9 @@ function productPacksHtml(p) {
         '<input class="control" data-pk="' + i + '" data-pkf="name" value="' + esc(u.name || '') +
         '" placeholder="' + (i === 0 ? 'box / bag / cover' : (i === 1 ? 'sheet / packet ×10' : 'bundle')) + '"></div>' +
       /* the count is in whatever this row is counted in: packets for row 1,
-         the pack named above for the rows below */
-      '<div class="field"><label>' + ((u.of && u.of.name ? pluralPack(u.of.name) : pluralPack(base)) +
-        ' in one ' + (u.name ? singularPack(u.name) : 'pack')) + '</label>' +
+         the pack named above for the rows below. Kept live by
+         refreshPackOfLists() while the owner picks the "counted in" value. */
+      '<div class="field"><label data-pklabel="' + i + '">' + packSizeLabel(u, base) + '</label>' +
         '<input class="control num" data-pk="' + i + '" data-pkf="size" inputmode="decimal" value="' +
         esc(u.size || '') + '" placeholder="14 / 12 / 10"></div>' +
       /* three fields per row, always: name | count | (counted in + own price).
@@ -2415,11 +2431,11 @@ function productPacksHtml(p) {
     : '<div class="hint pack-fill" id="packChainLive">Start with the pack you buy: name it (box / bag), ' +
         'then say how many ' + esc(base) + 's are inside.</div>';
   return '<div class="section-label">Packing — buy &amp; sell in packs</div>' +
-    '<div class="notice gold">' + svgIcon('info') + '<div><b>Copy the carton, one row at a time.</b> ' +
-      '<b>Row 1</b> = the pack you buy (box / bag) and how many ' + esc(pluralPack(base)) + ' are inside it. ' +
-      '<b>Row 2</b> = a pack inside the box (sheets) and how many ' + esc(pluralPack(base)) + ' it holds. ' +
-      'Then the app works out the rest, e.g. <b>1 box = 12 sheets = 120 ' + esc(pluralPack(base)) + '</b>. ' +
-      'Leave a price blank and your packet rate × the count is used.</div></div>' +
+    '<div class="notice gold">' + svgIcon('info') + '<div><b>Start from what is inside.</b> ' +
+      '<b>Row 1</b> is the pack that holds loose ' + esc(pluralPack(base)) + ' — the <b>sheet</b> — and how many go in it (10 or 14). ' +
+      '<b>Row 2</b> is the <b>box / bag</b> you buy, and how many sheets it holds (10, 12 or 14). ' +
+      'The app adds it up for you: <b>1 box = 12 sheets = 120 ' + esc(pluralPack(base)) + '</b>. ' +
+      'Leave a price blank and your ' + esc(base) + ' rate × the count is used.</div></div>' +
     rows.join('') +
     chainWords +
     '<div class="hint" id="packHint">Stock is always counted in <b>' + esc(base) + 's</b>: a box of 12 sheets × 10 ' +
@@ -2430,6 +2446,13 @@ function productPacksHtml(p) {
    (box / bag), row 2 is what is inside it. A row's size is therefore "how many
    of the pack named in 'counted in' live here", and the packet count follows.
    Rows that point at each other are rejected by validatePackRows(). */
+/* "packets in one sheet" / "sheets in one box" — the words follow the row's
+   own "counted in" choice, so the label never contradicts the field. */
+function packSizeLabel(u, base) {
+  const inWhat = u && u.of && u.of.name ? pluralPack(u.of.name) : pluralPack(base);
+  const what = u && u.name ? singularPack(u.name) : 'pack';
+  return inWhat + ' in one ' + what;
+}
 function readPackRows(m) {
   const rows = [];
   $$('.pack-def', m).forEach((row, i) => {
@@ -2449,20 +2472,32 @@ function refreshPackOfLists(m) {
   const rows = readPackRows(m);
   const base = String((($('[data-k=unit]', m) || {}).value) || 'pcs').trim() || 'pcs';
   rows.forEach((r) => {
-    if (r.row === 0) return;
     const sel = $('[data-pk="' + r.row + '"][data-pkf="of"]', m);
-    if (!sel) return;
-    const above = rows.filter((o) => o.row < r.row && o.name)
-      .map((o) => ({ name:o.name, label:pluralPack(o.name) }));
-    const want = sel.value || r.ofName || '';
-    const seen = {};
-    sel.innerHTML = '<option value="">' + esc(pluralPack(base)) + '</option>' +
-      above.filter((o) => {
-        const k = o.name.toLowerCase();
-        if (seen[k]) return false; seen[k] = true; return true;
-      }).map((o) => '<option value="' + esc(o.name) + '">' + esc(o.label) + '</option>').join('');
-    const keep = Array.from(sel.options).some((o) => o.value === want);
-    sel.value = keep ? want : '';
+    /* row 1 has no "counted in": it always counts in the base unit */
+    if (sel) {
+      const above = rows.filter((o) => o.row < r.row && o.name)
+        .map((o) => ({ name:o.name, label:pluralPack(o.name) }));
+      /* A row with nothing chosen yet is counted in the pack directly above
+         it — that is what a carton means (a box holds sheets, a sheet holds
+         packets). The owner can still point it anywhere in the list. */
+      const prevNamed = rows.filter((o) => o.row < r.row && o.name).pop();
+      const want = sel.value || r.ofName || (prevNamed ? prevNamed.name : '');
+      const seen = {};
+      sel.innerHTML = '<option value="">' + esc(pluralPack(base)) + '</option>' +
+        above.filter((o) => {
+          const k = o.name.toLowerCase();
+          if (seen[k]) return false; seen[k] = true; return true;
+        }).map((o) => '<option value="' + esc(o.name) + '">' + esc(o.label) + '</option>').join('');
+      const keep = Array.from(sel.options).some((o) => o.value === want);
+      sel.value = keep ? want : '';
+    }
+    /* the count label follows the row's own name and its "counted in" */
+    const lbl = $('[data-pklabel="' + r.row + '"]', m);
+    const nm = $('[data-pk="' + r.row + '"][data-pkf="name"]', m);
+    if (lbl) {
+      lbl.textContent = packSizeLabel(
+        { name: nm ? String(nm.value).trim() : '', of: sel && sel.value ? { name:sel.value } : null }, base);
+    }
   });
 }
 function packRowProblems(rows, baseUnit) {
@@ -2498,6 +2533,16 @@ function packRowProblems(rows, baseUnit) {
     if (!byName[key]) {
       problems.push({ row:r.row, field:'of',
         msg:'“' + r.ofName + '” is not one of your packs. Pick it from the “counted in” list, or leave it on ' + pluralPack(base) + '.' });
+      return;
+    }
+    /* A box must hold MORE than the pack it is counted in. "1 sheet = 10
+       boxes" is not a packing anyone can buy, and it silently means the box
+       never learned its sheet size. */
+    const innerRow = byName[key];
+    if (num(innerRow.size) > 0 && num(r.size) > 0 && num(r.size) <= num(innerRow.size)) {
+      problems.push({ row:r.row, field:'size',
+        msg:'A ' + singularPack(r.name) + ' has to hold more than one ' + singularPack(innerRow.name) +
+          ': ' + num(r.size) + ' ' + pluralPack(innerRow.name) + ' makes a smaller pack, not a bigger one.' });
       return;
     }
     /* walk up the chain: revisiting a pack means the rows describe a loop */
@@ -10039,7 +10084,7 @@ if (typeof window !== 'undefined') {
     /* v5.3 — pack units: sheets / boxes with exact pack pricing */
     packUnits, findPackUnit, packUnitPrice, packUnitCost, linePack, applyPackToLine,
     recomputePackLine, clearPackFromLine, setLineUnit, packLineText, packLineShort,
-    openProductModal, productFormHtml, productPacksHtmlRaw: productPacksHtml, refreshPackOfLists,
+    openProductModal, productFormHtml, productPacksHtmlRaw: productPacksHtml, refreshPackOfLists, packSizeLabel,
     packLineFields, packLinePdf, syncPackPriceFromBase, packBarHtml, handlePackInput, handlePackChange,
     productPacksHtml, readProductPacks, packQtyValue, packRateValue, packBaseSize, packUnitLabel,
     packLevels, packChain, packChainLines, packChainLineText, packingSummary, convertQty,
