@@ -1,5 +1,38 @@
 # 🔁 Backup & Restore — the simple version
 
+## I lost the bookmark / the app — are my bills gone?
+
+**No.** Your bills are not kept in the bookmark. They are kept **inside the
+browser, for that one web address**. A bookmark is only a shortcut to it.
+
+Open this again **on the same phone, in the same browser**:
+
+```
+https://arsath62.github.io/arsath-agencies-billing/
+```
+
+Everything is still there — every bill, party and product, exactly as you left
+it. **Bookmark it again** (Chrome menu ⋮ → ⭐; Safari → Share → Add to Home
+Screen) so it is one tap next time.
+
+> Use the **same browser**. Chrome and Safari on the same phone keep separate
+> data. If it was installed to the home screen, open that icon, not a new tab.
+
+**Then do this straight away:**
+
+1. **More → Backup & Restore → Save backup file (.json)** — keeps your *current*
+   data, including everything since the middle of last month.
+2. Keep that file somewhere off the phone (WhatsApp to yourself, Drive, email).
+3. Only if the app really is empty: **Choose backup file** and pick the file from
+   last month — then add the newer bills from your PDFs (see the last section,
+   *“The last safety net: your printed bills”*).
+
+**Never** clear the browser's site data / "Clear browsing data → Cookies and
+site data" for this site — that *is* what would delete the bills. Removing a
+bookmark does nothing to them.
+
+---
+
 **One file saves everything. One tap puts it back.**
 Everything (bills, parties, party rates, products, price lists, purchases, suppliers,
 expenses, stock, settings) is saved in **one `.json` file**. Nothing else can be restored.
