@@ -84,7 +84,7 @@ function initials(name) {
 }
 
 /* Software credit — shown on every customer bill and inside the app */
-const APP_VERSION = '5.6';   /* + bills read back out of their printed PDFs */   // visible in the app so an old hosted copy is obvious
+const APP_VERSION = '5.7';   /* + weekly automatic copies, + purchase bills print & read back */   // visible in the app so an old hosted copy is obvious
 const APP_CREDIT = { by: 'Mr. Arsathkhan', line: 'Billing software designed by Mr. Arsathkhan', mono: 'AK' };
 const OLD_DEFAULT_NOTE = 'Goods once sold will not be taken back. Interest @18% p.a. will be charged on overdue bills.';
 const NEW_DEFAULT_NOTE = 'Kindly verify the quantity and condition of goods at the time of delivery. Payment is requested on or before the due date. Please quote the invoice number in all correspondence.';
@@ -938,6 +938,9 @@ function saveDB() {
     /* rolling safety copy, throttled so it never doubles the cost of a save */
     const now = Date.now();
     if (now - lastBackupAt >= BACKUP_EVERY_MS) { lastBackupAt = now; writeBackup(json); }
+    /* The weekly snapshot runs AFTER the real data is on disk, and it is
+       allowed to fail: a backup problem must never stop a bill from saving. */
+    try { maybeWeeklyBackup(); } catch (e) {}
     return true;
   } catch (e) { toast('Could not save — device storage is full', 'bad'); return false; }
 }
@@ -2113,9 +2116,21 @@ function renderHome(el) {
 
   const recent = db.invoices.slice().sort(sortInvDesc).slice(0, 3);
 
+  /* A backup that never leaves the phone is not a backup. Say so, in plain
+     words, but only when it is true — no nagging when a copy is recent. */
+  const bkRemind = backupReminder();
   el.innerHTML =
     /* If boot had to fall back to the automatic safety copy, say so loudly and once.
        Silent recovery would leave the owner wondering why the numbers looked older. */
+    (bkRemind
+      ? '<div class="notice ' + (bkRemind.level === 'bad' ? 'red' : 'gold') + '" style="margin-bottom:13px">' +
+          svgIcon('alert') + '<div><b>' + esc(bkRemind.title) + '</b>' +
+          '<div class="sub">' + esc(bkRemind.text) + '</div></div>' +
+          '<div class="btn-row" style="margin-top:10px">' +
+            '<button class="btn btn-sm btn-primary" data-act="homeExport">' + svgIcon('download') + ' Save backup file</button>' +
+            '<button class="btn btn-sm btn-outline" data-act="goBackup">' + svgIcon('server') + ' Backup &amp; Restore</button>' +
+          '</div></div>'
+      : '') +
     (RESTORED_FROM_BACKUP
       ? '<div class="notice red" style="margin-bottom:14px">' + svgIcon('alert') +
           '<div><b>Your data was recovered automatically</b>' +
@@ -2215,7 +2230,8 @@ function renderHome(el) {
     if (inv) { location.hash = '#/invoice/' + inv.dataset.inv; return; }
     const act = e.target.closest('[data-act]'); if (!act) return;
     const a = act.dataset.act;
-    if (a === 'homeExport') { exportJSON(); return; }
+    if (a === 'homeExport') { exportJSON(); markBackupTakenOff(); handleRoute(); return; }
+    if (a === 'goBackup') { location.hash = '#/data'; return; }
     if (a === 'homeDismissRecovery') { clearRecoveryNotice(); handleRoute(); return; }
     if (a === 'sample') loadSample(true);
     if (a === 'newBill') { newDraft(); location.hash = '#/bill/new'; return; }
@@ -2237,6 +2253,114 @@ function drawWeekSelection(el) {
   const slot = $('#daySlot', el);
   if (slot) slot.innerHTML = homeState.day ? dayDetailHtml(homeState.day)
     : '<div class="hint" style="text-align:center;margin-top:10px">' + svgIcon('info') + ' Tap any bar to see that day\'s sales, profit and loss.</div>';
+}
+
+/* =====================================================================
+   6c. WEEKLY AUTOMATIC BACKUP
+   Two different jobs, and they are not the same thing:
+
+   1. KEEP weekly snapshots on the phone (in the browser's storage). This
+      protects against a bad edit, a wrong restore or a corrupted record —
+      not against losing the phone.
+   2. TELL the owner when the newest copy has not left the phone. A backup
+      that only ever lives on the same phone is not a backup.
+
+   Old weekly copies are rotated out at WEEKLY_KEEP. Growth is bounded, so
+   the snapshots can never fill the storage and stop a bill from saving —
+   and if writing one fails, the app quietly drops the oldest and carries on.
+   ===================================================================== */
+const WEEKLY_KEY = 'arsath_weekly_backups';
+const WEEKLY_LAST_OFF_KEY = 'arsath_last_backup_off';
+const WEEKLY_KEEP = 4;                        /* four weeks of copies */
+const WEEKLY_EVERY_MS = 7 * 24 * 60 * 60 * 1000;
+const WEEKLY_REMIND_MS = 7 * 24 * 60 * 60 * 1000;
+
+function readWeekly() {
+  try {
+    const raw = localStorage.getItem(WEEKLY_KEY);
+    const list = raw ? JSON.parse(raw) : [];
+    return Array.isArray(list) ? list.filter((w) => w && typeof w.json === 'string') : [];
+  } catch (e) { return []; }
+}
+function writeWeekly(list) {
+  try { localStorage.setItem(WEEKLY_KEY, JSON.stringify(list)); return true; }
+  catch (e) { return false; }
+}
+/* Make a snapshot if the newest one is a week old (or there is none).
+   Returns { made, at, kept, dropped } — never throws, never blocks a save. */
+function maybeWeeklyBackup(force) {
+  try {
+    const list = readWeekly();
+    const now = Date.now();
+    const newest = list.length ? list[list.length - 1] : null;
+    const newestAt = newest ? Date.parse(newest.at) || 0 : 0;
+    if (!force && newest && (now - newestAt) < WEEKLY_EVERY_MS) {
+      return { made:false, at:newest.at, kept:list.length, dropped:0 };
+    }
+    const json = JSON.stringify(db);
+    const entry = { at:new Date(now).toISOString(), json,
+      counts:backupCounts(db) };
+    let next = list.concat([entry]);
+    let dropped = 0;
+    /* rotate: keep the newest WEEKLY_KEEP copies */
+    while (next.length > WEEKLY_KEEP) { next.shift(); dropped += 1; }
+    /* if the phone will not take it, drop the oldest until it does — one copy
+       is worth more than none, and a failed save must never reach the bill */
+    let ok = writeWeekly(next);
+    while (!ok && next.length > 1) {
+      next.shift(); dropped += 1;
+      ok = writeWeekly(next);
+    }
+    if (!ok) return { made:false, at:'', kept:0, dropped, error:'storage full' };
+    return { made:true, at:entry.at, kept:next.length, dropped };
+  } catch (e) { return { made:false, at:'', kept:0, dropped:0, error:String(e && e.message || e) }; }
+}
+function weeklyBackups() { return readWeekly(); }
+/* When did a copy last leave this phone? Recorded when the owner taps
+   "Save backup file", "Share backup" or "Copy backup text". */
+function markBackupTakenOff() {
+  try { localStorage.setItem(WEEKLY_LAST_OFF_KEY, new Date().toISOString()); } catch (e) {}
+}
+function lastBackupOff() {
+  try {
+    const v = localStorage.getItem(WEEKLY_LAST_OFF_KEY);
+    return v && !isNaN(Date.parse(v)) ? v : '';
+  } catch (e) { return ''; }
+}
+/* The nag, in plain words. Returns null when nothing needs saying. */
+function backupReminder() {
+  const off = lastBackupOff();
+  const weekly = readWeekly();
+  const newestOnPhone = weekly.length ? weekly[weekly.length - 1].at : '';
+  const now = Date.now();
+  const offAge = off ? now - Date.parse(off) : Infinity;
+  const hasData = (db.invoices || []).length > 0 || (db.purchases || []).length > 0;
+  if (!hasData) return null;
+  if (!off) {
+    return { level:'bad', title:'No copy has ever left this phone',
+      text:'Your bills are only on this phone. If it is lost, they are gone. Save a backup file and keep it in WhatsApp / Drive.' };
+  }
+  if (offAge >= WEEKLY_REMIND_MS) {
+    const days = Math.floor(offAge / (24 * 60 * 60 * 1000));
+    return { level: days >= 21 ? 'bad' : 'gold',
+      title:'Last backup off this phone: ' + days + ' day' + (days === 1 ? '' : 's') + ' ago',
+      text:'Open Backup & Restore and save a fresh file. It takes one tap.' };
+  }
+  return null;
+}
+/* Restore one of the weekly copies. Undoable, like every other restore. */
+function restoreWeekly(at) {
+  const list = readWeekly();
+  const hit = list.filter((w) => w.at === at)[0];
+  if (!hit) return { ok:false, error:'That copy is no longer on this phone.' };
+  let data;
+  try { data = JSON.parse(hit.json); } catch (e) { return { ok:false, error:'That copy is damaged and cannot be read.' }; }
+  const before = JSON.stringify(db);
+  const res = restoreBackupData(data, 'weekly copy ' + at.slice(0, 10));
+  if (res.ok) {
+    noteRestore(before, 'weekly copy', backupCounts(db));
+  }
+  return res;
 }
 
 /* =====================================================================
@@ -2346,10 +2470,14 @@ function parseBillLines(lines, source) {
   const bill = { source:source || '', invoiceNo:'', date:'', time:'', mode:'', status:'',
     customer:{ name:'', address:'', phone:'', gstin:'' }, seller:{ name:'', gstin:'' },
     items:[], totals:{}, missing:[], warnings:[] };
+  /* one reader, both documents: a purchase bill says "Purchase No." and
+     "Supplier" where a sales bill says "Invoice No." and "Bill To" */
   lines.forEach((l) => {
     const t = l.text;
     let m;
     if ((m = t.match(/Invoice No\.?:\s*(\S+)/i))) bill.invoiceNo = m[1];
+    if (!bill.invoiceNo && (m = t.match(/Purchase No\.?:\s*(\S+)/i))) bill.invoiceNo = m[1];
+    if (/^Purchase Bill\b/i.test(t)) bill.kind = 'purchase';
     if ((m = t.match(/\bDate:\s*([0-9]{1,2}[-\/][0-9]{1,2}[-\/][0-9]{2,4})/i))) bill.date = m[1];
     if ((m = t.match(/\bTime:\s*([0-9]{1,2}:[0-9]{2}\s*[AP]?M?)/i))) bill.time = m[1];
     if ((m = t.match(/\bMode:\s*(Cash|UPI|Credit|Bank|Card|Cheque)\b/i))) bill.mode = m[1];
@@ -2358,7 +2486,8 @@ function parseBillLines(lines, source) {
   });
 
   /* the shop's own name: the largest plain text in the top-right block */
-  const billTo = lines.findIndex((l) => /^Bill To$/i.test(l.cells[0] && l.cells[0].text));
+  if (/^Purchase Bill\b/i.test(lines.map((l) => l.text).join(' '))) bill.kind = 'purchase';
+  const billTo = lines.findIndex((l) => /^(Bill To|Supplier)$/i.test(l.cells[0] && l.cells[0].text));
   let best = null;
   lines.slice(0, Math.max(0, billTo)).forEach((l) => {
     l.cells.forEach((c) => {
@@ -2370,12 +2499,14 @@ function parseBillLines(lines, source) {
     });
   });
   bill.seller.name = best ? best.t : '';
+  /* on a purchase bill the left-hand party is the SUPPLIER, not a customer */
+  bill.partyRole = bill.kind === 'purchase' ? 'supplier' : 'customer';
 
   /* the party: the left-hand cells from "Bill To" down to the item table. The
      invoice column is right-aligned, so it is split by the table's right half,
      not by its heading, and its labels are dropped by name. */
   if (billTo >= 0) {
-    const detailsLabel = /^(Invoice No\.|Date:|Time:|Mode:|Status:)/i;
+    const detailsLabel = /^(Invoice No\.|Purchase No\.|Date:|Time:|Mode:|Status:)/i;
     const block = [];
     for (let i = billTo + 1; i < lines.length && block.length < 7; i++) {
       const cells = lines[i].cells.filter((c) => c.x < 300 && !detailsLabel.test(c.text)).map((c) => c.text);
@@ -2471,9 +2602,9 @@ function parseBillLines(lines, source) {
     }
   }
 
-  if (!bill.invoiceNo) bill.missing.push('invoice number');
+  if (!bill.invoiceNo) bill.missing.push(bill.kind === 'purchase' ? 'purchase number' : 'invoice number');
   if (!bill.date) bill.missing.push('date');
-  if (!bill.customer.name) bill.missing.push('customer name');
+  if (!bill.customer.name) bill.missing.push(bill.kind === 'purchase' ? 'supplier name' : 'customer name');
   if (!bill.items.length) bill.missing.push('items');
 
   /* never trust the arithmetic: re-add the goods and compare with the page */
@@ -5704,6 +5835,202 @@ function downloadBlob(name, blob) {
   setTimeout(() => { try { URL.revokeObjectURL(url); } catch (e) {} try { a.remove(); } catch (e) {} }, 500);
   toast('Downloaded ' + name, 'ok');
 }
+/* A purchase bill printed in the same shape as the sales invoice. The owner
+   keeps the supplier's paper, but this is the app's own record of what was
+   bought — and, being printed by the same writer, it can be read back the same
+   way a sales bill can.
+   The supplier is on the LEFT under "Supplier", the purchase details on the
+   right, so one reader can handle both documents. */
+function buildPurchasePdf(pu) {
+  const W = PDF_A4_W - 2 * PDF_MARGIN;
+  const ops = [];
+  let y = 0;
+  const s = db.settings;
+  const sup = pu.supplier || {};
+  const items = pu.items || [];
+  /* A saved purchase stores totals WITHOUT the per-line breakdown, so the tax
+     totals are recomputed from the items here. Without this the CGST / SGST
+     columns printed 0.00 and the reader dutifully copied the zeros. */
+  const t = (pu.totals && Array.isArray(pu.totals.lines)) ? pu.totals : calcPurchaseTotals(items, pu);
+  const LINE = [0.49, 0.51, 0.58], INK = [0.07, 0.10, 0.16], LAV = [0.65, 0.63, 0.89];
+  const rs = (v) => 'Rs. ' + money(v, false);
+  const T = (x, yy, str, size, bold, align, color) => {
+    const sz = size || 8, bd = !!bold;
+    ops.push({ k:'t', x, y:yy, str:pdfStr(str), w:pdfTextWidth(str, sz, bd), size:sz, bold:bd, align:align||'l', color:color||INK });
+  };
+  const R = (x, yy, w, h, fill, stroke, lw) => ops.push({ k:'r', x, y:yy, w, h, fill, stroke, lw:lw||0.6 });
+  const LN = (x1, yy1, x2, yy2, lw, color) => ops.push({ k:'l', x1, y1:yy1, x2, y2:yy2, lw:lw||0.6, color:color||LINE });
+  const cw = [0.04,0.19,0.11,0.07,0.06,0.10,0.11,0.10,0.10,0.12].map((f) => W * f);
+  const cx = []; { let acc = 0; cw.forEach((w) => { cx.push(acc); acc += w; }); }
+  const cellTxt = (i, yy, str, size, bold, align, color) =>
+    T(align === 'r' ? cx[i] + cw[i] - 3 : align === 'c' ? cx[i] + cw[i]/2 : cx[i] + 3,
+      yy, str, size, bold, align, color);
+
+  T(W/2, 0, 'Purchase Bill', 12, true, 'c'); y += 18;
+  const sheetTop = y;
+  const hdrH = 62;
+  R(8, y + 5, 52, 44, [0.97,0.98,0.99], [0.80,0.83,0.88], 0.6);
+  T(34, y + 22, pdfAscii(initials(s.businessName)), 20, true, 'c');
+  T(W - 8, y + 5, pdfAscii(s.businessName), 15, true, 'r');
+  const addr = [s.addressLine1, s.addressLine2, s.pincode].filter(Boolean).join(', ');
+  const hdrLines = [
+    addr,
+    'Phone no.: ' + ([s.mobile, s.altMobile].filter(Boolean).join(' / ') || '-') +
+      (s.email ? '  Email: ' + s.email : ''),
+    'GSTIN: ' + (String(s.gstin || '-').toUpperCase()) + ', State: ' + (s.stateCode || '33') + '-' + (s.stateName || 'Tamil Nadu'),
+    'Goods received - this is the buyer copy, not the supplier tax invoice.'
+  ].filter(Boolean);
+  hdrLines.forEach((l, i) => T(W - 8, y + 24 + i * 9.4, pdfAscii(l), 8.2, false, 'r'));
+  y += hdrH; LN(0, y, W, y, 0.9);
+
+  const band = (yy, h, left, right) => {
+    R(0, yy, W, h, LAV, LINE, 0.7);
+    LN(W/2, yy, W/2, yy + h, 0.7);
+    T(9, yy + (h - 9)/2 + 1, pdfAscii(left), 8.8, true, 'l');
+    if (right != null) T(W/2 + 9, yy + (h - 9)/2 + 1, pdfAscii(right), 8.8, true, 'l');
+  };
+  band(y, 16, 'Supplier', 'Purchase Details');
+  ops[ops.length - 1] = { k:'t', x:W - 9, y:y + 4.5, str:pdfStr('Purchase Details'),
+    w:pdfTextWidth('Purchase Details', 8.8, true), size:8.8, bold:true, align:'r', color:INK };
+  y += 16;
+  const partyH = 54;
+  LN(W/2, y - 16, W/2, y + partyH, 0.7);
+  const supLines = [
+    { t: pdfAscii(sup.name || 'Supplier'), b: true },
+    sup.address ? { t: pdfAscii(sup.address) } : null,
+    sup.city ? { t: pdfAscii(sup.city) } : null,
+    sup.phone ? { t: 'Contact No.: ' + pdfAscii(sup.phone) } : null,
+    sup.gstin ? { t: 'GSTIN: ' + pdfAscii(String(sup.gstin).toUpperCase()) } : null
+  ].filter(Boolean);
+  supLines.forEach((l, i) => T(9, y + 6 + i * 9.2, l.t, l.b ? 10 : 8.4, !!l.b));
+  const detLines = [
+    'Purchase No.: ' + pdfAscii(pu.purchaseNo),
+    'Date: ' + fmtDate(pu.date),
+    'Mode: ' + pdfAscii(pu.paymentMode || 'Cash'),
+    'Status: ' + (purchaseDueOf(pu) > 0 ? 'Not Yet Paid' : 'Paid')
+  ].filter(Boolean);
+  detLines.forEach((l, i) => T(W - 9, y + 6 + i * 9.2, l, 8.4, false, 'r'));
+  y += partyH; LN(0, y, W, y, 0.9);
+
+  /* item table — same ten columns as the sales invoice so one reader reads both */
+  const tableTop = y;
+  const theadH = 17;
+  R(0, y, W, theadH, LAV, LINE, 0.7);
+  const heads = ['#', 'Item name', 'HSN/ SAC', 'Quantity', 'Unit', 'Price/ unit',
+                 'Taxable amount', 'CGST', 'SGST', 'Amount'];
+  heads.forEach((h, i) => cellTxt(i, y + (theadH - 7.6)/2 + 1, pdfAscii(h), 7, true, i === 1 ? 'l' : 'c'));
+  y += theadH;
+  const baseRowH = 15;
+  items.forEach((it, idx) => {
+    const c = calcLine(it.qty, it.rate, it.gst, 0);
+    const sp = splitGst(c.gst);
+    const packWrap = linePack(it) ? pdfWrap(pdfAscii(packLinePdf(it)), (W * 0.19) - 7, 6.3, false, 2) : [];
+    const rowH = baseRowH + Math.max(0, packWrap.length - 1) * 6.4;
+    const q = num(it.qty);
+    const unitRate = q ? r2(c.taxable / q) : num(it.rate);
+    const hsn = it.hsn || '';
+    const half = r2(num(it.gst) / 2) + '%';
+    cellTxt(0, y + 3, String(idx + 1), 8, false, 'c');
+    const nameLines = pdfWrap(it.name, cw[1] - 7, 8, true, 1);
+    cellTxt(1, y + 3, nameLines[0] || '', 8, true, 'l');
+    packWrap.forEach((ln, i2) => cellTxt(1, y + 10.4 + i2 * 6.4, ln, 6.3, false, 'l'));
+    cellTxt(2, y + 3, pdfAscii(hsn), 7.6, false, 'c');
+    cellTxt(3, y + 3, String(q), 8, false, 'c');
+    cellTxt(4, y + 3, pdfAscii(it.unit || 'pcs'), 7.6, false, 'c');
+    cellTxt(5, y + 3, money(unitRate, false), 7.8, false, 'r');
+    cellTxt(6, y + 3, money(c.taxable, false), 7.8, false, 'r');
+    cellTxt(7, y + 2.5, money(sp.cgst, false), 7.8, false, 'r');
+    cellTxt(7, y + 9, '(' + half + ')', 6, false, 'r');
+    cellTxt(8, y + 2.5, money(sp.sgst, false), 7.8, false, 'r');
+    cellTxt(8, y + 9, '(' + half + ')', 6, false, 'r');
+    cellTxt(9, y + 3, money(c.total, false), 8.2, true, 'r');
+    y += rowH;
+    LN(0, y, W, y, 0.5);
+  });
+  const totalQty = r2(sum(items, (it) => num(it.qty)));
+  const cgstTotal = r2((t.lines || []).reduce((a, l) => a + splitGst(l.gstAmt || 0).cgst, 0));
+  const sgstTotal = r2((t.lines || []).reduce((a, l) => a + splitGst(l.gstAmt || 0).sgst, 0));
+  R(0, y, W, 16, [0.97,0.98,0.99], null);
+  cellTxt(1, y + 4, 'Total', 8.4, true, 'l');
+  cellTxt(3, y + 4, String(totalQty), 8.4, true, 'c');
+  cellTxt(6, y + 4, money(t.subTotal, false), 8.4, true, 'r');
+  cellTxt(7, y + 4, money(cgstTotal, false), 8.4, true, 'r');
+  cellTxt(8, y + 4, money(sgstTotal, false), 8.4, true, 'r');
+  cellTxt(9, y + 4, money(r2(num(t.subTotal) + num(t.totalGst) + num(t.charges) - num(t.discount)), false), 8.4, true, 'r');
+  y += 16; LN(0, y, W, y, 0.9);
+  const tableEnd = y;
+  cx.forEach((x) => { if (x) LN(x, tableTop, x, tableEnd, 0.45); });
+
+  /* lower block: the money, in the same shape as the invoice */
+  const amtLines = [['Sub Total', rs(t.subTotal), false]];
+  if (num(t.charges) > 0) amtLines.push(['Freight / charges', rs(t.charges), false]);
+  if (num(t.discount) > 0) amtLines.push(['Discount received', '- ' + rs(t.discount), false]);
+  amtLines.push(['Purchase Total', rs(t.grand), true]);
+  amtLines.push(['Paid', rs(pu.amountPaid), false]);
+  amtLines.push(['Balance', rs(purchaseDueOf(pu)), false]);
+  const boxH = 16 + amtLines.length * 13;
+  R(W/2, y, W/2, boxH, [0.97,0.98,0.99], LINE, 0.7);
+  let ay2 = y + 8;
+  amtLines.forEach(([k2, v2, big]) => {
+    T(W/2 + 9, ay2, pdfAscii(k2), big ? 9 : 8.4, !!big);
+    ops.push({ k:'t', x:W - 9, y:ay2, str:pdfStr(v2), w:pdfTextWidth(v2, big ? 9 : 8.4, !!big),
+      size:big ? 9 : 8.4, bold:!!big, align:'r', color:INK });
+    ay2 += 13;
+  });
+  y += boxH + 8;
+  if (pu.notes) { T(0, y, 'Notes: ' + pdfAscii(pu.notes), 8, false); y += 12; }
+  T(0, y + 6, 'Computer-generated purchase record', 7.6, false, 'l', [0.42,0.45,0.5]);
+
+  /* scale the finished page to fit A4, exactly as the invoice does */
+  const totalH = y + 24;
+  const k = Math.min(1, (PDF_A4_H - 2 * PDF_MARGIN) / totalH);
+  const tx0 = PDF_MARGIN, ty0 = PDF_A4_H - PDF_MARGIN;
+  const stream = [];
+  stream.push('q ' + k.toFixed(5) + ' 0 0 ' + k.toFixed(5) + ' ' + tx0.toFixed(3) + ' ' + ty0.toFixed(3) + ' cm');
+  const Y = (top) => (PDF_A4_H - top).toFixed(2);
+  ops.forEach((o) => {
+    if (o.k === 't') {
+      const w = o.w || 0;
+      let x = o.x;
+      if (o.align === 'r') x -= w;
+      else if (o.align === 'c') x -= w / 2;
+      stream.push('q ' + o.color.join(' ') + ' rg BT /' + (o.bold ? 'F2' : 'F1') + ' ' + o.size +
+        ' Tf ' + x.toFixed(2) + ' ' + Y(o.y + o.size * 0.78) + ' Td (' + o.str + ') Tj ET Q');
+    } else if (o.k === 'r') {
+      stream.push('q');
+      if (o.fill) stream.push(o.fill.join(' ') + ' rg');
+      if (o.stroke) stream.push(o.stroke.join(' ') + ' RG ' + o.lw + ' w');
+      stream.push(o.x.toFixed(2) + ' ' + Y(o.y + o.h) + ' ' + o.w.toFixed(2) + ' ' + o.h.toFixed(2) + ' re ' +
+        (o.fill && o.stroke ? 'B' : o.fill ? 'f' : 'S'));
+      stream.push('Q');
+    } else if (o.k === 'l') {
+      stream.push('q ' + o.color.join(' ') + ' RG ' + o.lw + ' w ' + o.x1.toFixed(2) + ' ' + Y(o.y1) +
+        ' m ' + o.x2.toFixed(2) + ' ' + Y(o.y2) + ' l S Q');
+    }
+  });
+  stream.push('Q');
+  const bytes = pdfEnvelope(stream.join('\n'), {
+    title: purchaseDocTitle(pu),
+    author: s.businessName,
+    subject: 'Purchase ' + pu.purchaseNo + ' from ' + (sup.name || 'supplier')
+  });
+  return { bytes, name: purchaseFileBase(pu) + '.pdf', title: purchaseDocTitle(pu), pages:1, scale:k };
+}
+function purchaseDocTitle(pu) {
+  const sup = (pu.supplier || {}).name || 'supplier';
+  return 'Purchase ' + String(pu.purchaseNo || '') + ' - ' + sup + ' - ' + (db.settings.businessName || 'Arsath Agencies');
+}
+function purchaseFileBase(pu) {
+  const sup = String((pu.supplier || {}).name || 'supplier').replace(/[\\/:*?"<>|]/g, '').trim();
+  return 'Purchase ' + String(pu.purchaseNo || '') + ' - ' + sup + ' - ' + String(pu.date || '');
+}
+function savePurchasePdf(pu) {
+  try {
+    const pdf = buildPurchasePdf(pu);
+    downloadBlob(pdf.name, new Blob([pdf.bytes], { type:'application/pdf' }));
+  } catch (err) { reportCrash('savePurchasePdf', err); toast('Could not build the purchase PDF', 'bad'); }
+}
+
 function saveInvoicePdf(inv) {
   try {
     const pdf = buildInvoicePdf(inv);
@@ -7091,6 +7418,7 @@ function renderPurchaseView(el, params) {
     '<div class="invoice-actions">' +
       '<button class="btn btn-outline" data-act="back">' + svgIcon('back') + ' Back</button>' +
       '<button class="btn btn-primary" data-act="edit">' + svgIcon('edit') + ' Edit</button>' +
+      '<button class="btn btn-outline" data-act="savePdf">' + svgIcon('pdf') + ' PDF</button>' +
       '<button class="btn btn-teal" data-act="again">' + svgIcon('copy') + ' Buy Again</button>' +
     '</div>' +
 
@@ -7177,6 +7505,7 @@ function renderPurchaseView(el, params) {
     const act = e.target.closest('[data-act]'); if (!act) return;
     const a = act.dataset.act;
     if (a === 'back') { if (history.length > 1) history.back(); else location.hash = '#/purchases'; return; }
+    if (a === 'savePdf') return savePurchasePdf(pu);
     if (a === 'edit') { puDraft = purchaseToDraft(pu); persistPuDraft(); location.hash = '#/purchase/' + pu.id; return; }
     if (a === 'again') {
       const d = newPuDraft();
@@ -9208,6 +9537,7 @@ function undoLastRestore() {
   }
 }
 async function shareBackup() {
+  markBackupTakenOff();
   const text = backupPayload(), name = backupFileName();
   if (navigator.share && typeof File !== 'undefined') {
     try {
@@ -9228,6 +9558,14 @@ async function shareBackup() {
 }
 function backupTextForScreen() { return backupPayload(); }
 /* What the PDF reader found, in plain words, with a button that adds them. */
+/* Should adding read-back PURCHASES move the stock?
+   The default is NO. If the stock was already counted on the phone (because
+   the bill was entered there before it was printed), adding it again would
+   quietly inflate every count — the one mistake that costs money. The owner
+   ticks the box only when the purchase has never been entered here. */
+let pdfMoveStock = false;
+function pdfPurchasesMoveStock() { return !!pdfMoveStock; }
+function setPdfMoveStock(v) { pdfMoveStock = !!v; }
 function pdfImportStateHtml() {
   const st = pdfImportState;
   const bills = st.bills || [];
@@ -9250,6 +9588,17 @@ function pdfImportStateHtml() {
     '<div class="pdf-list">' + rows + '</div>' +
     (st.failed && st.failed.length
       ? '<div class="hint">' + st.failed.map((f) => '• ' + esc(f)).join('<br>') + '</div>' : '') +
+    (bills.some((b) => b.kind === 'purchase')
+      ? '<div class="notice gold" style="margin-top:4px">' + svgIcon('warehouse') + '<div>' +
+          '<b>These are purchase bills.</b>' +
+          '<div class="sub" style="margin-top:3px">A purchase is what adds to stock. If you already ' +
+          'entered these on this phone before printing them, that stock is already counted — leave the ' +
+          'box below empty.</div></div></div>' +
+        '<label class="pdf-check"><input type="checkbox" id="pdfMoveStock"' +
+          (pdfMoveStock ? ' checked' : '') + '>' +
+          ' <span>Also add these <b>quantities to stock</b> — tick only if this phone has never ' +
+          'counted them</span></label>'
+      : '') +
     (usable ? '<button class="btn btn-teal btn-block" data-act="applyPdfBills">' + svgIcon('check') +
       ' Add these ' + usable + ' bill' + (usable === 1 ? '' : 's') + '</button>' : '') +
     '<button class="btn btn-outline btn-block" data-act="clearPdfBills" style="margin-top:7px">' +
@@ -9303,7 +9652,12 @@ function readFileAsLatin1(file) {
 function applyPdfBills() {
   const st = pdfImportState;
   if (!st || !(st.bills || []).length) return { ok:false, error:'No bills read yet.' };
-  const built = backupFromPdfBills(st.bills);
+  /* a purchase bill and a sales bill are different documents: a sale never
+     moves stock here, but a purchase does. Route them separately. */
+  const saleBills = st.bills.filter((b) => b.kind !== 'purchase');
+  const boughtBills = st.bills.filter((b) => b.kind === 'purchase');
+  const built = backupFromPdfBills(saleBills);
+  const bought = purchasesFromPdfBills(boughtBills);
   const before = JSON.stringify(db);
   try {
     forceBackup();
@@ -9334,14 +9688,62 @@ function applyPdfBills() {
       db.invoices.push(iv);
       added.bills += 1;
     });
+    /* ---- purchases ------------------------------------------------------
+       Only the ones that are genuinely new are considered at all, so a PDF
+       that repeats a purchase already in the app changes NOTHING — not the
+       stock, not the cost. */
+    added.bought = 0; added.movedStock = 0;
+    const fresh = (bought.purchases || []).filter((pu) => !db.purchases.some((x) =>
+      String(x.purchaseNo) === String(pu.purchaseNo) && String(x.date) === String(pu.date)));
+    if (fresh.length) {
+      const supMap = {};
+      (bought.suppliers || []).forEach((sp) => {
+        const hit = db.suppliers.filter((x) => String(x.name).trim().toLowerCase() === String(sp.name).trim().toLowerCase())[0];
+        if (hit) supMap[sp.id] = hit.id;
+        else { db.suppliers.push(sp); supMap[sp.id] = sp.id; }
+      });
+      const bProdMap = {};
+      (bought.products || []).forEach((p) => {
+        const hit = db.products.filter((x) => String(x.name).trim().toLowerCase() === String(p.name).trim().toLowerCase())[0];
+        if (hit) bProdMap[p.id] = hit.id;
+        else { db.products.push(p); bProdMap[p.id] = p.id; added.products += 1; }
+      });
+      /* WOULD THIS DOUBLE MY STOCK? An old purchase printed off a phone that
+         already counted it would, if its qty were added again. The owner is
+         asked once, above, and the default is the safe answer: no. */
+      const moveStock = pdfPurchasesMoveStock();
+      fresh.forEach((pu) => {
+        pu.supplierId = supMap[pu.supplierId] || null;
+        pu.items.forEach((it) => { it.productId = bProdMap[it.productId] || null; });
+        db.purchases.push(pu);
+        added.bought += 1;
+        if (moveStock) { try { applyPurchaseStock(pu); added.movedStock += 1; } catch (e) {} }
+        else pu._stockApplied = true;   /* already counted by whoever printed it */
+      });
+      /* cost follows the newest purchase, and only for purchases really added */
+      try {
+        const touched = {};
+        fresh.forEach((pu) => pu.items.forEach((it) => { if (it.productId) touched[it.productId] = 1; }));
+        Object.keys(touched).forEach((pid) => refreshProductCost(productById(pid)));
+      } catch (e) {}
+    }
     const saved = saveDB();
     pdfImportState = null;
+    const bits = [];
+    if (added.bills) bits.push(added.bills + ' sale bill' + (added.bills === 1 ? '' : 's'));
+    if (added.bought) bits.push(added.bought + ' purchase' + (added.bought === 1 ? '' : 's'));
+    if (!bits.length) bits.push('nothing new');
     setBackupMessage(saved ? 'ok' : 'bad',
       saved ? 'Bills added from PDFs' : 'Could not save on this device',
-      saved ? (added.bills + ' bill' + (added.bills === 1 ? '' : 's') + ' added, ' +
+      saved ? (bits.join(' and ') + ' added, ' +
         added.parties + ' new part' + (added.parties === 1 ? 'y' : 'ies') + ', ' +
         added.products + ' new item' + (added.products === 1 ? '' : 's') +
-        '. Nothing was deleted. Stock was not changed.')
+        '. Nothing was deleted. ' +
+        (added.bought
+          ? (added.movedStock
+              ? 'Stock and cost now include those purchases.'
+              : 'Stock was not changed; cost follows the latest purchase.')
+          : 'Stock was not changed.'))
         : 'The bills are on screen but the phone refused to store them (storage may be full).');
     toast(saved ? added.bills + ' bill(s) added' : 'Not saved — storage full', saved ? 'ok' : 'bad');
     try { handleRoute(); } catch (e) {}
@@ -9352,6 +9754,65 @@ function applyPdfBills() {
     try { handleRoute(); } catch (e) {}
     return { ok:false, error:String((err && err.message) || err) };
   }
+}
+/* Turn purchase bills read out of PDFs into real purchases.
+   A purchase is different from a sale: it is what MOVES stock and sets the
+   landed cost. So these are added as purchases and the stock effect is applied
+   once, through the app's own applier — never twice. */
+function purchasesFromPdfBills(bills) {
+  const suppliers = [], products = [], purchases = [], warnings = [];
+  const seen = {};
+  (bills || []).forEach((b) => {
+    if (!b || b.kind !== 'purchase') { warnings.push((b && b.source) || 'a PDF' + ' is not a purchase bill — skipped.'); return; }
+    if (b.missing && b.missing.length) {
+      warnings.push((b.source || 'a PDF') + ' could not be read: missing ' + b.missing.join(', '));
+      return;
+    }
+    const key = String(b.invoiceNo || '') + '|' + isoFromPrinted(b.date);
+    if (seen[key]) { warnings.push((b.source || 'a PDF') + ' repeats purchase ' + b.invoiceNo + ' — kept once.'); return; }
+    seen[key] = true;
+
+    const name = String(b.customer.name || '').trim();
+    let sup = suppliers.filter((x) => String(x.name).trim().toLowerCase() === name.toLowerCase())[0];
+    if (!sup) {
+      sup = { id:uid('s'), created:nowStamp(), updated:nowStamp(), name:name || 'Supplier',
+        phone:b.customer.phone || '', address:b.customer.address || '', gstin:b.customer.gstin || '',
+        city:'', email:'', notes:'' };
+      suppliers.push(sup);
+    }
+    const puNo = String(b.invoiceNo || '').trim() || ('PDF-' + isoFromPrinted(b.date));
+    const items = b.items.map((it) => {
+      const qty = num(it.qty);
+      const rate = qty > 0 && num(it.taxable) > 0 ? num(it.taxable) / qty : num(it.rate);
+      const tax = num(it.cgst) + num(it.sgst), base = num(it.taxable);
+      const gst = (tax > 0 && base > 0) ? r2(Math.round((tax / base) * 1000) / 10) : 0;
+      const pname = String(it.name || 'Item').trim();
+      let prod = products.filter((p) => String(p.name).trim().toLowerCase() === pname.toLowerCase())[0];
+      if (!prod) {
+        prod = { id:uid('p'), created:nowStamp(), name:pname, rate:r2(rate), cost:r2(rate), costManual:r2(rate),
+          gst, unit:String(it.unit || 'pcs'), code:String(it.hsn || ''), minQty:'', packs:[],
+          stock:{ qty:0, moves:[] }, favourite:false };
+        products.push(prod);
+      }
+      return { productId:prod.id, name:pname, unit:String(it.unit || 'pcs'), hsn:String(it.hsn || ''),
+        qty, rate, gst, taxable:num(it.taxable), gstAmt:tax, total:num(it.amount),
+        charges:0, discountShare:0, netValue:num(it.taxable), unitCost:rate };
+    }).filter((it) => it.name && it.qty > 0);
+
+    const grand = num(b.totals.grand) || items.reduce((s2, it) => s2 + it.taxable + it.gstAmt, 0);
+    purchases.push({
+      id:uid('pu'), purchaseNo:puNo, date:isoFromPrinted(b.date) || todayISO(),
+      supplierId:sup.id, supplier:{ name:sup.name, phone:sup.phone, address:sup.address, gstin:sup.gstin },
+      items, charges:0, discount:0,
+      totals:{ subTotal:num(b.totals.taxable) || r2(items.reduce((s2, it) => s2 + it.taxable, 0)),
+        totalGst:num(b.totals.cgst) + num(b.totals.sgst), charges:0, discount:0, grand,
+        qty:r2(items.reduce((s2, it) => s2 + it.qty, 0)) },
+      amountPaid:0, paymentMode:b.mode || 'Cash', paymentDate:isoFromPrinted(b.date),
+      paymentNote:'', notes:'Rebuilt from the printed purchase bill' + (b.source ? ' (' + b.source + ')' : ''),
+      createdAt:nowStamp(), updatedAt:nowStamp(), _stockApplied:false, _fromPdf:true
+    });
+  });
+  return { suppliers, products, purchases, warnings };
 }
 function renderData(el) {
   const size = (JSON.stringify(db).length / 1024).toFixed(1);
@@ -9452,6 +9913,46 @@ function renderData(el) {
         'step 1 can move to another phone or your PC.</div>' +
     '</div>' +
 
+    /* ---- WEEKLY AUTOMATIC COPIES ----------------------------------------- */
+    '<div class="card backup-card">' +
+      '<div class="backup-head"><span class="backup-num">W</span><div><h3>Weekly automatic copies</h3>' +
+        '<div class="sub">AUTOMATIC · one copy kept each week · last 4 weeks</div></div></div>' +
+      (function () {
+        const wk = weeklyBackups();
+        const off = lastBackupOff();
+        let html = '<div class="kv compact" style="margin-bottom:10px">' +
+            '<div><span>Copies on this phone</span><b>' + wk.length + ' of ' + WEEKLY_KEEP + '</b></div>' +
+            '<div><span>Newest automatic copy</span><b>' +
+              (wk.length ? esc(fmtDate(wk[wk.length - 1].at.slice(0, 10))) : '—') + '</b></div>' +
+            '<div><span>Last copy taken off the phone</span><b>' +
+              (off ? esc(fmtDate(off.slice(0, 10))) : 'never') + '</b></div>' +
+          '</div>';
+        if (!wk.length) {
+          html += '<div class="hint">The first copy is made by itself the next time you save a bill. ' +
+            'It then refreshes once a week, so there is always something to go back to.</div>';
+        } else {
+          html += '<div class="hint" style="margin-bottom:9px">Go back to the state at the start of any of these weeks. ' +
+            'Nothing is deleted — your current data is snapshotted first, and Undo stays available in step 3.</div>';
+          wk.slice().reverse().forEach((w) => {
+            const c = w.counts || {};
+            html += '<div class="kv compact" style="align-items:center">' +
+                '<div style="flex:1"><span>' + esc(fmtDate(w.at.slice(0, 10))) + '</span>' +
+                  '<b style="font-weight:600">' + (c.bills || 0) + ' bills · ' + (c.products || 0) + ' items · ' +
+                  (c.customers || 0) + ' parties</b></div>' +
+                '<button class="btn btn-sm btn-outline" data-act="restoreWeekly" data-at="' + esc(w.at) + '">Restore</button>' +
+              '</div>';
+          });
+        }
+        html += '<div class="btn-row" style="margin-top:10px">' +
+            '<button class="btn btn-outline" data-act="weeklyNow">' + svgIcon('download') + ' Make one now</button>' +
+          '</div>' +
+          '<div class="hint"><b>These copies live on this phone only.</b> They save you from a wrong edit, a bad ' +
+            'restore or a cluttered record — not from a lost or broken phone. That is what <b>step 1</b> is for, ' +
+            'and why the app reminds you on the home screen when your last file copy is over a week old.</div>';
+        return html;
+      })() +
+    '</div>' +
+
     /* ---- spreadsheet reports (clearly NOT restorable) -------------------- */
     '<div class="card"><div class="card-head"><div class="card-title"><span class="dot">' + svgIcon('list') + '</span>' +
       '<div><h3>Spreadsheet reports (Excel only)</h3><div class="sub">These CANNOT be restored into the app</div></div></div></div>' +
@@ -9537,6 +10038,7 @@ function renderData(el) {
     if (a === 'shareBackup') return shareBackup();
     if (a === 'copyBackup') {
       const text = backupTextForScreen();
+      markBackupTakenOff();
       const box = $('[data-r=exportText]', el);
       if (box) { box.value = text; box.focus(); try { box.select(); } catch (e2) {} }
       if (navigator.clipboard && navigator.clipboard.writeText) {
@@ -9549,7 +10051,7 @@ function renderData(el) {
     if (a === 'import') { const f = $('#importFile', el); if (f) f.click(); return; }
     if (a === 'importPdf') { const f = $('#importPdfFiles', el); if (f) f.click(); return; }
     if (a === 'applyPdfBills') return applyPdfBills();
-    if (a === 'clearPdfBills') { pdfImportState = null; return handleRoute(); }
+    if (a === 'clearPdfBills') { pdfImportState = null; pdfMoveStock = false; return handleRoute(); }
     if (a === 'restorePaste') {
       const box = $('[data-r=paste]', el);
       const text = box ? String(box.value || '') : '';
@@ -9561,6 +10063,34 @@ function renderData(el) {
     if (a === 'exportPnl') return exportPnlCSV();
     if (a === 'exportPu') return exportPurchasesCSV();
     if (a === 'exportStock') return exportStockCSV();
+    if (a === 'weeklyNow') {
+      const r = maybeWeeklyBackup(true);
+      toast(r.made ? 'Weekly copy saved on this phone' : (r.error ? 'Could not write the copy — storage is full' : 'Copy saved'),
+        r.made ? 'ok' : 'bad');
+      handleRoute();
+      return;
+    }
+    if (a === 'restoreWeekly') {
+      const at = act.dataset.at;
+      const wk = weeklyBackups().filter((w) => w.at === at)[0];
+      if (!wk) { toast('That copy is no longer on this phone', 'bad'); return; }
+      if (await confirmBox('Go back to this weekly copy?',
+          'This puts the app back to how it was on ' + fmtDate(at.slice(0, 10)) + ' with ' +
+          (wk.counts.bills || 0) + ' bills, ' + (wk.counts.products || 0) + ' products and ' +
+          (wk.counts.customers || 0) + ' parties.\n\nAnything entered after that date will no longer show. ' +
+          'Your current data is snapshotted first, and Undo appears in step 3.', 'Restore this copy', true)) {
+        const before = JSON.stringify(db);
+        const res = restoreWeekly(at);
+        if (res.ok) {
+          noteRestore(before, 'weekly copy of ' + fmtDate(at.slice(0, 10)), backupCounts(db));
+          setBackupMessage('ok', 'Weekly copy restored',
+            'The app now has ' + backupCountsText(backupCounts(db)) + '. Tap Undo in step 3 if this is not right.');
+          toast('Restored · ' + backupCounts(db).bills + ' bills', 'ok');
+          handleRoute();
+        } else toast('Restore failed: ' + (res.error || 'unknown'), 'bad');
+      }
+      return;
+    }
     if (a === 'backupNow') {
       const okB = forceBackup();
       toast(okB ? 'Safety copy saved on this phone' : 'Could not write the copy — storage is full', okB ? 'ok' : 'bad');
@@ -9615,6 +10145,9 @@ function renderData(el) {
     if (files && files.length) { await readPdfFiles(files); handleRoute(); }
     try { e.target.value = ''; } catch (err) {}
   };
+  /* the stock checkbox remembers itself across redraws */
+  const mv = $('#pdfMoveStock', el);
+  if (mv) mv.onchange = (e) => { setPdfMoveStock(e.target.checked); };
   updateInstallButton();
 }
 function download(name, text, type) {
@@ -9628,6 +10161,7 @@ function download(name, text, type) {
 }
 function csvCell(c) { return '"' + String(c == null ? '' : c).replace(/"/g, '""') + '"'; }
 function exportJSON() {
+  markBackupTakenOff();
   download(backupFileName(), backupPayload(), 'application/json');
   setBackupMessage('ok', 'Backup file saved',
     'Look for ' + backupFileName() + ' in your Downloads / Files folder. Keep this .json file — it is the only copy you can restore on another phone.');
@@ -10603,14 +11137,19 @@ if (typeof window !== 'undefined') {
     openStockConvertSheet, billChecks, billCheckHtml, favouriteProducts, toggleFavourite,
     recentPartyPrices, repeatBillDraft, switchLineUnit, blankItem, invoiceToDraft,
     buildInvoiceFromDraft, packUnitPrice, packUnitCost, setDraftFromBill, getDraft, commitBill,
-    buildInvoicePdf, setDraft, newDraft,
+    buildInvoicePdf, setDraft, newDraft, buildPurchasePdf, savePurchasePdf, purchaseDocTitle,
     readBillPdfText, backupFromPdfBills, pdfImportStateHtml, isoFromPrinted, parseBillLines,
     applyPdfBills, readPdfFiles, pdfState: () => pdfImportState, renderData,
+    purchasesFromPdfBills, setPdfImportState: (v) => { pdfImportState = v; },
+    setPdfMoveStock, pdfPurchasesMoveStock,
+    maybeWeeklyBackup, weeklyBackups, backupReminder, lastBackupOff, markBackupTakenOff,
+    restoreWeekly, WEEKLY_KEEP, WEEKLY_EVERY_MS, WEEKLY_REMIND_MS,
     blankPuItem, packRowProblems, readPackRows,
     deleteBill, newDraft,
     /* v5.2 — simple backup & restore */
     backupCounts, backupCountsText, backupFileName, backupPayload, parseBackupText,
     readBackupFile, restoreBackupData, restoreFromText, undoLastRestore, shareBackup,
+    lastRestoreOf: () => lastRestore,
     backupTextForScreen, setBackupMessage,
     get lastRestore() { return lastRestore; },
     get lastBackupMessage() { return lastBackupMessage; },

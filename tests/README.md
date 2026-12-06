@@ -3,7 +3,7 @@
 Plain Node, **no dependencies**. Run them from the project folder before publishing.
 
 ```bash
-node tests/run-tests.js        # 253 checks · exit code 1 on any failure
+node tests/run-tests.js        # 308 checks · exit code 1 on any failure
 node tests/smoke-screens.js    # renders every screen; throws if any template breaks
 ```
 
@@ -32,6 +32,8 @@ node tests/smoke-screens.js    # renders every screen; throws if any template br
 | 19 | the packing form can be filled in top to bottom; labels follow the row live |
 | 20 | a printed bill can be read back out of its own PDF, exactly |
 | 21 | Backup & Restore offers "Bills from printed PDFs"; it merges and never moves stock |
+| 22 | a purchase bill prints, reads back exactly, and moves stock only when the box is ticked — never twice |
+| 23 | a weekly copy keeps itself, rotates to 4, restores with Undo, and nags when no file has left the phone |
 
 ## How it works
 

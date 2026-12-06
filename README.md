@@ -3,6 +3,26 @@
 Offline-first billing PWA for **Arsath Agencies** — one `index.html`, one `app.js`,
 one `app.css`, installable on Android / iPhone, works with no network.
 
+**Version 5.7** — a **weekly automatic copy** now keeps itself, and **purchase
+bills print and read back** like sales bills do.
+
+*Weekly copies.* Every save quietly checks whether a week has passed; if it
+has, the app keeps a copy. The last **4 weeks** stay on the phone (older ones
+rotate out, so storage never fills), each with its own **Restore** button in
+Backup & Restore. A website cannot silently write a file onto your phone, so
+these copies live in the browser — they save you from a wrong edit or a bad
+restore, not from a lost phone. For that, the app now watches the last time a
+copy **left the phone** and shows a yellow bar on Home once that is over a week
+old, with a one-tap *Save backup file*.
+
+*Purchase bills.* A purchase can be printed to PDF (*Purchase Bill*, with the
+supplier, purchase number, packing and GST), and read back exactly like a sales
+bill. The difference is that a purchase **is** what moves stock and sets cost —
+so the import asks, with the safe answer already selected, whether to add the
+quantities to stock. Say no when the phone already counted them; adding them
+twice would silently inflate every count. A purchase already in the app is
+skipped completely — stock, cost and ledger untouched.
+
 **Version 5.5** — the packing sheet is rebuilt from the smallest pack
 outwards: **row 1 is the sheet** and how many packets are in it, **row 2 is the
 box or bag** and how many sheets it holds. The form writes the packing back in

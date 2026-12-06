@@ -2062,5 +2062,10 @@ html[data-dark="1"] .check-row{background:var(--surface)}
 .pdf-list{margin:10px 0 4px;display:flex;flex-direction:column;gap:7px}
 .pdf-found{background:#f7f9fb;border:1px solid #e3e8ee;border-radius:11px;padding:9px 11px;font-size:13.5px;line-height:1.45}
 .pdf-found b{color:#0f172a}
+/* the "does this move stock?" choice — big enough to tap, clear enough to trust */
+.pdf-check{display:flex;gap:10px;align-items:flex-start;margin:9px 0 4px;padding:11px 12px;
+  background:#fffdf5;border:1px solid #f0e2bd;border-radius:11px;font-size:13.5px;line-height:1.45;cursor:pointer}
+.pdf-check input{width:19px;height:19px;margin:1px 0 0;flex:none;accent-color:#0f766e}
+.pdf-check span{flex:1}
 .pdf-found .sub{display:block;color:#64748b;font-size:12px;margin-top:2px}
 .pdf-found .pdf-bad{display:block;color:#b91c1c;font-size:12px;margin-top:3px}
