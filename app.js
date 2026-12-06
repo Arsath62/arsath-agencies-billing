@@ -84,7 +84,7 @@ function initials(name) {
 }
 
 /* Software credit — shown on every customer bill and inside the app */
-const APP_VERSION = '5.5';   /* packing rebuilt box-first, with live validation */   // visible in the app so an old hosted copy is obvious
+const APP_VERSION = '5.6';   /* + bills read back out of their printed PDFs */   // visible in the app so an old hosted copy is obvious
 const APP_CREDIT = { by: 'Mr. Arsathkhan', line: 'Billing software designed by Mr. Arsathkhan', mono: 'AK' };
 const OLD_DEFAULT_NOTE = 'Goods once sold will not be taken back. Interest @18% p.a. will be charged on overdue bills.';
 const NEW_DEFAULT_NOTE = 'Kindly verify the quantity and condition of goods at the time of delivery. Payment is requested on or before the due date. Please quote the invoice number in all correspondence.';
@@ -163,6 +163,7 @@ const P = {
   database:'M12 8c4.4 0 8-1.3 8-3s-3.6-3-8-3-8 1.3-8 3 3.6 3 8 3M4 5v14c0 1.7 3.6 3 8 3s8-1.3 8-3V5M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3',
   search:'M11 19a8 8 0 1 0 0-16 8 8 0 0 0 0 16M21 21l-4.3-4.3',
   print:'M6 9V3h12v6M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2M6 14h12v7H6z',
+  pdf:'M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8zM14 3v5h5M9 13h6M9 17h4',
   share:'M4 12v7a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-7M12 16V3M8 7l4-4 4 4',
   whatsapp:'M12 3a9 9 0 0 0-7.7 13.6L3 21l4.6-1.2A9 9 0 1 0 12 3M8.6 8.2c.2-.4.4-.4.6-.4h.5c.2 0 .4 0 .6.5l.7 1.7c.1.2 0 .4-.1.5l-.4.5c-.1.2-.2.3 0 .6.4.7 1 1.4 1.9 1.9.3.2.4.1.6-.1l.5-.6c.1-.2.3-.2.5-.1l1.6.8c.2.1.3.2.3.4 0 .6-.4 1.3-1 1.5-.4.1-.9.2-2.4-.5-1.8-.9-3-2.9-3.2-3.3-.2-.4-.6-1.2-.1-2.1z',
   download:'M12 3v12M8 11l4 4 4-4M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2',
@@ -2236,6 +2237,360 @@ function drawWeekSelection(el) {
   const slot = $('#daySlot', el);
   if (slot) slot.innerHTML = homeState.day ? dayDetailHtml(homeState.day)
     : '<div class="hint" style="text-align:center;margin-top:10px">' + svgIcon('info') + ' Tap any bar to see that day\'s sales, profit and loss.</div>';
+}
+
+/* =====================================================================
+   6b. READING BILLS BACK OUT OF THEIR OWN PDF
+   Every bill the app prints is written as PLAIN, UNCOMPRESSED text, so a
+   printed bill is a real copy of the bill rather than a picture of it. That
+   makes the PDFs the last safety net: if the phone is lost, or a restore goes
+   wrong, the recent bills can be read back out of the files the shop already
+   keeps.
+   Nothing here is guessed. A field that is not on the page stays empty and is
+   named; totals are re-added and compared with the printed total.
+   ===================================================================== */
+/* what the last PDF import found, kept for the result screen */
+let pdfImportState = null;
+function pdfUnescape(s) {
+  let out = '';
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i];
+    if (c !== '\\') { out += c; continue; }
+    const n = s[++i];
+    if (n === undefined) break;
+    if (n === 'n') out += '\n';
+    else if (n === 'r') out += '\r';
+    else if (n === 't') out += '\t';
+    else if (n === 'b') out += '\b';
+    else if (n === 'f') out += '\f';
+    else if (n === '(' || n === ')' || n === '\\') out += n;
+    else if (n >= '0' && n <= '7') {
+      let oct = n;
+      for (let k = 0; k < 2 && s[i + 1] >= '0' && s[i + 1] <= '7'; k++) oct += s[++i];
+      out += String.fromCharCode(parseInt(oct, 8));
+    } else out += n;
+  }
+  return out;
+}
+/* One placed piece of text, with where it sits and how big it is. */
+function pdfTextRuns(content) {
+  const runs = [];
+  let tm = { x: 0, y: 0 };
+  let size = 9;
+  /* BT resets the text matrix — without it every Td adds to the last one and
+     the whole page drifts into nonsense coordinates. */
+  const re = /BT|(-?[\d.]+)\s+(-?[\d.]+)\s+(-?[\d.]+)\s+(-?[\d.]+)\s+(-?[\d.]+)\s+(-?[\d.]+)\s+Tm|([-\d.]+)\s+([-\d.]+)\s+Td|([-\d.]+)\s+([-\d.]+)\s+TD|([\d.]+)\s+Tf|(\((?:[^()\\]|\\.)*\))\s*Tj/g;
+  let m;
+  while ((m = re.exec(content))) {
+    if (m[0] === 'BT') { tm = { x: 0, y: 0 }; continue; }
+    if (m[1] !== undefined) tm = { x: parseFloat(m[5]), y: parseFloat(m[6]) };
+    else if (m[7] !== undefined) tm = { x: tm.x + parseFloat(m[7]), y: tm.y + parseFloat(m[8]) };
+    else if (m[9] !== undefined) tm = { x: tm.x + parseFloat(m[9]), y: tm.y + parseFloat(m[10]) };
+    else if (m[11] !== undefined) size = parseFloat(m[11]) || size;
+    else if (m[12] !== undefined) {
+      runs.push({ x: tm.x, y: tm.y, size,
+        text: pdfUnescape(m[12].slice(1, -1)) });
+    }
+  }
+  return runs;
+}
+/* Group runs into visual lines: same y (within half a line), left to right. */
+function pdfLinesOf(runs) {
+  const rows = [];
+  runs.forEach((r) => {
+    if (!String(r.text).trim()) return;
+    const hit = rows.find((row) => Math.abs(row.y - r.y) <= Math.max(2, r.size * 0.45));
+    if (hit) hit.runs.push(r);
+    else rows.push({ y: r.y, size: r.size, runs: [r] });
+  });
+  rows.sort((a, b) => b.y - a.y);
+  return rows.map((row) => {
+    row.runs.sort((a, b) => a.x - b.x);
+    return { y: row.y, size: row.size,
+      cells: row.runs.map((r) => ({ x: r.x, text: r.text })),
+      text: row.runs.map((r) => r.text).join(' ').replace(/\s+/g, ' ').trim() };
+  }).filter((l) => l.text);
+}
+function pdfTextLinesOf(content) { return pdfLinesOf(pdfTextRuns(content)); }
+/* "5 sheets x14 packets = 70 packet" -> the numbers, in the owner's words. */
+function parsePackText(txt) {
+  const t = String(txt || '').replace(/\s+/g, ' ').trim();
+  if (!t) return null;
+  const out = { raw:t, packs:0, unit:'', inner:'', per:0, base:0 };
+  const total = t.match(/=\s*([\d.]+)\s*([A-Za-z]+)?/);
+  if (total) { out.base = num(total[1]); out.inner = String(total[2] || '').trim(); }
+  const chained = t.match(/^([\d.]+)\s+([A-Za-z]+)\s*x\s*([\d.]+)\s+([A-Za-z]+)\s+of\s+([\d.]+)/i);
+  if (chained) { out.packs = num(chained[1]); out.unit = chained[2]; out.per = num(chained[5]); return out; }
+  const simple = t.match(/^([\d.]+)\s+([A-Za-z]+)\s*x\s*([\d.]+)\s+([A-Za-z]+)/i);
+  if (simple) {
+    out.packs = num(simple[1]); out.unit = simple[2]; out.per = num(simple[3]);
+    if (!out.inner) out.inner = simple[4];
+    return out;
+  }
+  const loose = t.match(/^([\d.]+)\s+([A-Za-z]+)/);
+  if (loose) { out.packs = num(loose[1]); out.unit = loose[2]; }
+  return out;
+}
+function isoFromPrinted(txt) {
+  const t = String(txt || '').trim();
+  let m = t.match(/^(\d{1,2})[-\/](\d{1,2})[-\/](\d{2,4})$/);
+  if (m) {
+    let y = m[3];
+    if (y.length === 2) y = '20' + y;
+    return y + '-' + String(m[2]).padStart(2, '0') + '-' + String(m[1]).padStart(2, '0');
+  }
+  return /^\d{4}-\d{2}-\d{2}$/.test(t) ? t : '';
+}
+/* Take the printed lines of one bill and return the bill they describe. */
+function parseBillLines(lines, source) {
+  const bill = { source:source || '', invoiceNo:'', date:'', time:'', mode:'', status:'',
+    customer:{ name:'', address:'', phone:'', gstin:'' }, seller:{ name:'', gstin:'' },
+    items:[], totals:{}, missing:[], warnings:[] };
+  lines.forEach((l) => {
+    const t = l.text;
+    let m;
+    if ((m = t.match(/Invoice No\.?:\s*(\S+)/i))) bill.invoiceNo = m[1];
+    if ((m = t.match(/\bDate:\s*([0-9]{1,2}[-\/][0-9]{1,2}[-\/][0-9]{2,4})/i))) bill.date = m[1];
+    if ((m = t.match(/\bTime:\s*([0-9]{1,2}:[0-9]{2}\s*[AP]?M?)/i))) bill.time = m[1];
+    if ((m = t.match(/\bMode:\s*(Cash|UPI|Credit|Bank|Card|Cheque)\b/i))) bill.mode = m[1];
+    if ((m = t.match(/Status:\s*(.+)$/i))) bill.status = m[1].trim();
+    if ((m = t.match(/GSTIN:\s*([0-9A-Z]{15})/i)) && !bill.seller.gstin) bill.seller.gstin = m[1];
+  });
+
+  /* the shop's own name: the largest plain text in the top-right block */
+  const billTo = lines.findIndex((l) => /^Bill To$/i.test(l.cells[0] && l.cells[0].text));
+  let best = null;
+  lines.slice(0, Math.max(0, billTo)).forEach((l) => {
+    l.cells.forEach((c) => {
+      const t = c.text.trim();
+      if (!/^[A-Za-z][A-Za-z .,&'()-]{2,}$/.test(t)) return;
+      if (/^(Tax Invoice|Invoice|Bill To|Invoice Details)$/i.test(t)) return;
+      if (c.x < 250) return;
+      if (!best || l.size > best.size) best = { t, size:l.size };
+    });
+  });
+  bill.seller.name = best ? best.t : '';
+
+  /* the party: the left-hand cells from "Bill To" down to the item table. The
+     invoice column is right-aligned, so it is split by the table's right half,
+     not by its heading, and its labels are dropped by name. */
+  if (billTo >= 0) {
+    const detailsLabel = /^(Invoice No\.|Date:|Time:|Mode:|Status:)/i;
+    const block = [];
+    for (let i = billTo + 1; i < lines.length && block.length < 7; i++) {
+      const cells = lines[i].cells.filter((c) => c.x < 300 && !detailsLabel.test(c.text)).map((c) => c.text);
+      const t = cells.join(' ').replace(/\s+/g, ' ').trim();
+      if (!t) break;
+      if (/^#$/.test(t) || /^Item name$/i.test(t)) break;
+      if (/^Contact No\.:/i.test(t)) { bill.customer.phone = t.replace(/^Contact No\.:\s*/i, '').trim(); continue; }
+      block.push(t);
+    }
+    bill.customer.name = block[0] || '';
+    bill.customer.address = block.slice(1).join(', ');
+  }
+
+  /* the item table, read by the x position of each column */
+  const hIdx = lines.findIndex((l) => /^#\s+Item name/i.test(l.text.replace(/\s+/g, ' ')));
+  if (hIdx >= 0) {
+    const head = lines[hIdx];
+    const label = (name) => {
+      const c = head.cells.find((cc) => new RegExp('^' + name, 'i').test(cc.text));
+      return c ? c.x - 6 : null;
+    };
+    const bounds = [
+      { key:'idx', x:label('#') }, { key:'name', x:label('Item name') },
+      { key:'hsn', x:label('HSN') }, { key:'qty', x:label('Quantity') },
+      { key:'unit', x:label('Unit') }, { key:'rate', x:label('Price') },
+      { key:'taxable', x:label('Taxable') }, { key:'cgst', x:label('CGST') },
+      { key:'sgst', x:label('SGST') }, { key:'amount', x:label('Amount') }
+    ].filter((b) => b.x != null).sort((a, b) => a.x - b.x);
+    /* each column owns the space from its left edge to the next column's */
+    const cellAt = (line, x) => {
+      const i = bounds.findIndex((b) => b.x === x);
+      const next = i >= 0 && bounds[i + 1] ? bounds[i + 1].x : Infinity;
+      return line.cells.filter((c) => c.x >= x - 3 && c.x < next - 3).map((c) => c.text).join(' ').trim();
+    };
+    const endIdx = lines.findIndex((l, i) => i > hIdx && /^Total\b/i.test(l.text));
+    const body = lines.slice(hIdx + 1, endIdx > hIdx ? endIdx : lines.length);
+    let cur = null;
+    body.forEach((l) => {
+      const first = l.cells[0] ? l.cells[0].text : '';
+      const isNewRow = /^\d+$/.test(first) && l.cells[0].x <= (bounds[0].x + 12);
+      /* a wrapped pack description ("1 box x20 sheets of 14 packets =" /
+         "280 packet") continues the row above */
+      const inNameCol = l.cells.length === 1 && l.cells[0].x < 60;
+      if (cur && !isNewRow && (inNameCol || (/packet|sheets?|boxes?|pcs/i.test(l.text) && !/^Total\b/i.test(l.text)))) {
+        cur.raw.push(l.text); return;
+      }
+      if (isNewRow) {
+        cur = { name:'', pack:'', hsn:'', qty:0, unit:'', rate:0, taxable:0, cgst:0, sgst:0, amount:0, raw:[] };
+        bill.items.push(cur);
+      }
+      if (!cur) return;
+      cur.raw.push(l.text);
+      bounds.forEach((b) => {
+        const v = cellAt(l, b.x);
+        if (!v) return;
+        if (b.key === 'idx') return;
+        if (b.key === 'name') { if (!cur.name && !/^\d/.test(v)) cur.name = v; }
+        else if (b.key === 'hsn') { if (/^[0-9]{4,8}$/.test(v)) cur.hsn = v; }
+        else if (b.key === 'qty') { if (/^[\d.]+$/.test(v) && !cur.qty) cur.qty = num(v); }
+        else if (b.key === 'unit') { if (/^[A-Za-z ]+$/.test(v) && !cur.unit && v.length < 14) cur.unit = v.trim(); }
+        else if (b.key === 'rate') { if (/^[\d.,]+$/.test(v) && !cur.rate) cur.rate = num(v); }
+        else if (b.key === 'taxable') { if (/^[\d.,]+$/.test(v) && !cur.taxable) cur.taxable = num(v); }
+        else if (b.key === 'cgst') { if (/^[\d.,]+$/.test(v) && !cur.cgst) cur.cgst = num(v); }
+        else if (b.key === 'sgst') { if (/^[\d.,]+$/.test(v) && !cur.sgst) cur.sgst = num(v); }
+        else if (b.key === 'amount') { if (/^[\d.,]+$/.test(v) && !cur.amount) cur.amount = num(v); }
+      });
+    });
+    bill.items.forEach((it) => {
+      it.raw = it.raw.map((t) => String(t).replace(/\(\s*[\d.]+%\s*\)/g, ' ').replace(/\s+/g, ' ').trim());
+      const joined = [];
+      it.raw.forEach((t) => {
+        const prev = joined[joined.length - 1];
+        if (prev && /=\s*$/.test(prev) && /^[\d.]+\s+[A-Za-z]+$/.test(t)) joined[joined.length - 1] = prev + ' ' + t;
+        else joined.push(t);
+      });
+      it.raw = joined;
+      const packLine = it.raw.find((t) => /x\s*[\d.]/i.test(t) && /(\bof\b|=\s*[\d.]+)/i.test(t)) ||
+        it.raw.find((t) => /=\s*[\d.]+\s*[A-Za-z]+/.test(t));
+      if (packLine) { const p = parsePackText(packLine); if (p) it.pack = p; }
+    });
+    const totalLine = endIdx >= 0 ? lines[endIdx] : null;
+    if (totalLine) {
+      const pick = (key) => { const b = bounds.find((bb) => bb.key === key); return b ? num(cellAt(totalLine, b.x)) : 0; };
+      bill.totals.qty = pick('qty');
+      bill.totals.taxable = pick('taxable');
+      bill.totals.cgst = pick('cgst');
+      bill.totals.sgst = pick('sgst');
+      bill.totals.grand = pick('amount');
+      if (!bill.totals.grand) {
+        const nums = totalLine.cells.map((c) => num(c.text)).filter((n) => n > 0);
+        bill.totals.grand = nums.length ? nums[nums.length - 1] : 0;
+      }
+    }
+  }
+
+  if (!bill.invoiceNo) bill.missing.push('invoice number');
+  if (!bill.date) bill.missing.push('date');
+  if (!bill.customer.name) bill.missing.push('customer name');
+  if (!bill.items.length) bill.missing.push('items');
+
+  /* never trust the arithmetic: re-add the goods and compare with the page */
+  const added = bill.items.reduce((s, it) => s + num(it.taxable), 0);
+  if (bill.totals.grand) {
+    const sum = bill.items.reduce((s, it) => s + num(it.amount), 0);
+    if (Math.abs(sum - bill.totals.grand) > 1) {
+      bill.warnings.push('items add to ' + sum.toFixed(2) + ' but the bill total says ' + bill.totals.grand.toFixed(2));
+    }
+  }
+  if (bill.items.some((it) => !(it.qty > 0))) bill.warnings.push('an item has no quantity');
+  if (bill.totals.taxable && Math.abs(added - bill.totals.taxable) > 1.5) {
+    bill.warnings.push('taxable amounts add to ' + added.toFixed(2) + ' but the total says ' + bill.totals.taxable.toFixed(2));
+  }
+  return bill;
+}
+/* Read one PDF given its bytes as a latin1 string. */
+function readBillPdfText(binary, source) {
+  if (/\/FlateDecode/.test(binary)) {
+    const err = new Error('This PDF is compressed, so its text cannot be read. Re-print the bill from the app — the app writes plain-text PDFs.');
+    err.code = 'COMPRESSED';
+    throw err;
+  }
+  const streams = [];
+  const re = /stream\r?\n/g;
+  let m;
+  while ((m = re.exec(binary))) {
+    const start = m.index + m[0].length;
+    const end = binary.indexOf('endstream', start);
+    if (end < 0) break;
+    streams.push(binary.slice(start, end));
+    re.lastIndex = end + 9;
+  }
+  const lines = [];
+  streams.forEach((s) => pdfTextLinesOf(s).forEach((l) => lines.push(l)));
+  if (!lines.length) {
+    const err = new Error('No text found in this PDF — it may be a photo or a scan.');
+    err.code = 'NO_TEXT';
+    throw err;
+  }
+  return parseBillLines(lines, source);
+}
+/* The pack description on the bill -> the note kept on the rebuilt line. */
+function packNoteFromPdf(pack) { return pack && pack.raw ? String(pack.raw) : ''; }
+/* Build a backup (the app's own restore format) out of bills read from PDFs.
+   Stock is deliberately NOT rebuilt: every bill is marked _stockApplied so a
+   restore cannot double-count against what the owner has entered since. */
+function backupFromPdfBills(bills) {
+  const products = [], customers = [], invoices = [], warnings = [];
+  const seen = {};
+  (bills || []).forEach((b) => {
+    if (b.missing && b.missing.length) {
+      warnings.push((b.source || 'a PDF') + ' could not be read: missing ' + b.missing.join(', '));
+      return;
+    }
+    const key = String(b.invoiceNo || '') + '|' + String(b.date || '');
+    if (b.invoiceNo && seen[key]) {
+      warnings.push((b.source || 'a PDF') + ' repeats bill ' + b.invoiceNo + ' — kept once.');
+      return;
+    }
+    seen[key] = true;
+
+    const date = isoFromPrinted(b.date);
+    const name = String(b.customer.name || '').trim();
+    let cust = customers.filter((c) => String(c.name).trim().toLowerCase() === name.toLowerCase())[0];
+    if (!cust) {
+      cust = { id:uid('c'), created:nowStamp(), updated:nowStamp(), name:name || 'Customer',
+        phone:b.customer.phone || '', address:b.customer.address || '', gstin:b.customer.gstin || '',
+        city:'', email:'', notes:'', priceListId:'', rates:[] };
+      customers.push(cust);
+    }
+    const invNo = String(b.invoiceNo || '').trim() || ('PDF-' + (date || 'unknown'));
+
+    const items = b.items.map((it) => {
+      const qty = num(it.qty);
+      /* The per-unit price comes from TAXABLE ÷ QTY, not from the printed
+         "Price/ unit": the app prints a full-precision rate and rounds it, so a
+         pack line can read 81.43 while the exact figure is 81.4285… . */
+      const rate = qty > 0 && num(it.taxable) > 0 ? num(it.taxable) / qty : num(it.rate);
+      const tax = num(it.cgst) + num(it.sgst), base = num(it.taxable);
+      const gst = (tax > 0 && base > 0) ? r2(Math.round((tax / base) * 1000) / 10) : 0;
+      const pname = String(it.name || 'Item').trim();
+      let prod = products.filter((p) => String(p.name).trim().toLowerCase() === pname.toLowerCase())[0];
+      if (!prod) {
+        prod = { id:uid('p'), created:nowStamp(), name:pname, rate:r2(rate), cost:r2(rate),
+          gst, unit:String(it.unit || 'pcs'), code:String(it.hsn || ''), minQty:'',
+          packs:[], stock:{ qty:0, moves:[] }, favourite:false };
+        products.push(prod);
+      }
+      return { productId:prod.id, name:pname, unit:String(it.unit || 'pcs'), hsn:String(it.hsn || ''),
+        qty, rate, gst, cost:rate, source:'manual',
+        sourceLabel:'From PDF bill ' + invNo, priceListId:null,
+        _packText:packNoteFromPdf(it.pack) };
+    }).filter((it) => it.name && it.qty > 0);
+
+    const grand = num(b.totals.grand) || items.reduce((s, it) => s + num(it.taxable) * (1 + num(it.gst) / 100), 0);
+    const recd = 0;
+    invoices.push({
+      id:uid('inv'), invoiceNo:invNo, date, customerId:cust.id,
+      customer:{ name:cust.name, phone:cust.phone, address:cust.address, gstin:cust.gstin },
+      priceListId:null, items, discount:0, roundOff:0, taxInclusive:false, taxPayable:0, expenses:[],
+      totals:{ subTotal:num(b.totals.taxable), totalGst:num(b.totals.cgst) + num(b.totals.sgst),
+        discount:0, roundOff:0, grand },
+      amountReceived:recd, payments:[], paymentButton:null,
+      status:'unpaid', paymentMode:b.mode || 'Cash', paymentDate:date, paymentNote:'',
+      notes:'Rebuilt from the printed PDF bill' + (b.source ? ' (' + b.source + ')' : '') +
+        '. Cost was left at the selling price, so profit on this bill reads as zero until you re-price it.',
+      createdAt:nowStamp(), updatedAt:nowStamp(), _stockApplied:true, _fromPdf:true
+    });
+  });
+  const maxNo = invoices.reduce((mx, iv) => {
+    const m = String(iv.invoiceNo).match(/(\d+)\s*$/);
+    return m ? Math.max(mx, parseInt(m[1], 10)) : mx;
+  }, 0);
+  return { backup: { version:DB_VERSION, settings:{}, priceLists:[], customers, suppliers:[],
+      products, invoices, purchases:[], expenses:[],
+      counters:{ invoice:maxNo, purchase:0 } }, warnings };
 }
 
 /* =====================================================================
@@ -8872,6 +9227,132 @@ async function shareBackup() {
   return { ok:true, shared:false, name };
 }
 function backupTextForScreen() { return backupPayload(); }
+/* What the PDF reader found, in plain words, with a button that adds them. */
+function pdfImportStateHtml() {
+  const st = pdfImportState;
+  const bills = st.bills || [];
+  const rows = bills.map((b) => {
+    const it = (b.items || []).length;
+    return '<div class="pdf-found">' +
+      '<b>' + esc(b.invoiceNo || '(no number)') + '</b> · ' + esc(fmtPrintedDate(b.date)) +
+      ' · ' + esc(b.customer.name || 'party not read') +
+      '<span class="sub">' + it + ' item' + (it === 1 ? '' : 's') + ' · ₹' +
+        money(num(b.totals.grand), false) + '</span>' +
+      (b.missing.length ? '<span class="pdf-bad">needs: ' + esc(b.missing.join(', ')) + '</span>' : '') +
+      (b.warnings || []).map((w) => '<span class="pdf-bad">' + esc(w) + '</span>').join('') +
+    '</div>';
+  }).join('');
+  const usable = bills.filter((b) => !(b.missing || []).length).length;
+  return '<div class="notice ' + (usable ? 'teal' : 'red') + '">' + svgIcon(usable ? 'check' : 'alert') + '<div>' +
+      '<b>' + usable + ' bill' + (usable === 1 ? '' : 's') + ' read from ' + bills.length + ' PDF' +
+      (bills.length === 1 ? '' : 's') + '.</b>' +
+      '<div class="sub" style="margin-top:3px">Check them against your papers, then add them.</div></div></div>' +
+    '<div class="pdf-list">' + rows + '</div>' +
+    (st.failed && st.failed.length
+      ? '<div class="hint">' + st.failed.map((f) => '• ' + esc(f)).join('<br>') + '</div>' : '') +
+    (usable ? '<button class="btn btn-teal btn-block" data-act="applyPdfBills">' + svgIcon('check') +
+      ' Add these ' + usable + ' bill' + (usable === 1 ? '' : 's') + '</button>' : '') +
+    '<button class="btn btn-outline btn-block" data-act="clearPdfBills" style="margin-top:7px">' +
+      svgIcon('x') + ' Close</button>';
+}
+function fmtPrintedDate(txt) {
+  const iso = isoFromPrinted(txt);
+  if (!iso) return String(txt || '');
+  try { return fmtDate(iso); } catch (e) { return iso; }
+}
+/* Read the chosen PDFs. Nothing is saved here — the owner sees what was found
+   first, exactly like the restore screen. */
+async function readPdfFiles(files) {
+  const list = Array.from(files || []);
+  const bills = [], failed = [];
+  for (const f of list) {
+    try {
+      const binary = await readFileAsLatin1(f);
+      bills.push(readBillPdfText(binary, f.name));
+    } catch (err) {
+      failed.push(f.name + ': ' + String((err && err.message) || err));
+    }
+  }
+  bills.sort((a, b) => String(isoFromPrinted(a.date)).localeCompare(String(isoFromPrinted(b.date))));
+  pdfImportState = { bills, failed, at: nowStamp() };
+  toast(bills.length ? bills.length + ' bill(s) read — check them below' : 'No bill could be read', bills.length ? 'ok' : 'bad');
+  return pdfImportState;
+}
+/* PDF bytes as a latin1 string: that is what the page content is written in. */
+function readFileAsLatin1(file) {
+  return new Promise((resolve, reject) => {
+    const fr = new FileReader();
+    fr.onload = () => {
+      try {
+        const buf = fr.result;
+        const bytes = new Uint8Array(buf);
+        let out = '';
+        const CH = 8192;
+        for (let i = 0; i < bytes.length; i += CH) {
+          out += String.fromCharCode.apply(null, bytes.subarray(i, i + CH));
+        }
+        resolve(out);
+      } catch (e) { reject(e); }
+    };
+    fr.onerror = () => reject(new Error('This file could not be read.'));
+    fr.readAsArrayBuffer(file);
+  });
+}
+/* Add the bills that were read. They are MERGED into what is already here:
+   no existing bill, party or product is touched, and stock is not moved. */
+function applyPdfBills() {
+  const st = pdfImportState;
+  if (!st || !(st.bills || []).length) return { ok:false, error:'No bills read yet.' };
+  const built = backupFromPdfBills(st.bills);
+  const before = JSON.stringify(db);
+  try {
+    forceBackup();
+    const incoming = migrate(built.backup);
+    const added = { bills:0, parties:0, products:0 };
+    /* parties: match by name, else add */
+    const custMap = {};
+    (incoming.customers || []).forEach((c) => {
+      const hit = db.customers.filter((x) => String(x.name).trim().toLowerCase() === String(c.name).trim().toLowerCase())[0];
+      if (hit) custMap[c.id] = hit.id;
+      else { db.customers.push(c); custMap[c.id] = c.id; added.parties += 1; }
+    });
+    /* products: match by name, else add */
+    const prodMap = {};
+    (incoming.products || []).forEach((p) => {
+      const hit = db.products.filter((x) => String(x.name).trim().toLowerCase() === String(p.name).trim().toLowerCase())[0];
+      if (hit) prodMap[p.id] = hit.id;
+      else { db.products.push(p); prodMap[p.id] = p.id; added.products += 1; }
+    });
+    /* bills: skip a number that is already in the app */
+    (incoming.invoices || []).forEach((iv) => {
+      const dup = db.invoices.filter((x) => String(x.invoiceNo) === String(iv.invoiceNo) &&
+        String(x.date) === String(iv.date))[0];
+      if (dup) return;
+      iv.customerId = custMap[iv.customerId] || null;
+      iv.items.forEach((it) => { it.productId = prodMap[it.productId] || null; });
+      iv._stockApplied = true;            /* stock never moves from a rebuilt bill */
+      db.invoices.push(iv);
+      added.bills += 1;
+    });
+    const saved = saveDB();
+    pdfImportState = null;
+    setBackupMessage(saved ? 'ok' : 'bad',
+      saved ? 'Bills added from PDFs' : 'Could not save on this device',
+      saved ? (added.bills + ' bill' + (added.bills === 1 ? '' : 's') + ' added, ' +
+        added.parties + ' new part' + (added.parties === 1 ? 'y' : 'ies') + ', ' +
+        added.products + ' new item' + (added.products === 1 ? '' : 's') +
+        '. Nothing was deleted. Stock was not changed.')
+        : 'The bills are on screen but the phone refused to store them (storage may be full).');
+    toast(saved ? added.bills + ' bill(s) added' : 'Not saved — storage full', saved ? 'ok' : 'bad');
+    try { handleRoute(); } catch (e) {}
+    return { ok:saved, added };
+  } catch (err) {
+    try { db = migrate(JSON.parse(before)); } catch (e) {}
+    setBackupMessage('bad', 'Could not add those bills', String((err && err.message) || err));
+    try { handleRoute(); } catch (e) {}
+    return { ok:false, error:String((err && err.message) || err) };
+  }
+}
 function renderData(el) {
   const size = (JSON.stringify(db).length / 1024).toFixed(1);
   const cur = backupCounts(db);
@@ -8921,6 +9402,22 @@ function renderData(el) {
       '<div class="hint"><b>On iPhone:</b> if the backup is in WhatsApp, first tap Share → <b>Save to Files</b>, ' +
         'then come back here and choose it. You will always see exactly what is inside the file ' +
         'before anything is replaced.</div>' +
+    '</div>' +
+
+    /* ---- STEP 2b: BILLS FROM THEIR PRINTED PDFs ------------------------- */
+    '<div class="card backup-card">' +
+      '<div class="backup-head"><span class="backup-num">2b</span><div><h3>Bills from printed PDFs</h3>' +
+        '<div class="sub">READ BACK · a last copy you already have</div></div></div>' +
+      (pdfImportState && pdfImportState.bills && pdfImportState.bills.length
+        ? pdfImportStateHtml()
+        : '<div class="notice gold">' + svgIcon('pdf') + '<div><b>Every bill you printed is a copy of that bill.</b> ' +
+            'Pick the PDFs and the app reads the number, date, party, items, packing, quantity, rate, GST and total ' +
+            'straight off the page — nothing is guessed, and money is never invented.</div></div>') +
+      '<button class="btn btn-outline btn-block backup-main" data-act="importPdf">' + svgIcon('upload') +
+        ' Choose bill PDFs</button>' +
+      '<input type="file" id="importPdfFiles" accept="application/pdf,.pdf" multiple hidden>' +
+      '<div class="hint" style="margin-top:6px">This <b>adds</b> those bills to what is already here — it never ' +
+        'deletes anything. Stock is not moved: set the real count once in Stock → Opening.</div>' +
     '</div>' +
 
     /* ---- STEP 3: UNDO / SAFETY COPY -------------------------------------- */
@@ -9050,6 +9547,9 @@ function renderData(el) {
       return;
     }
     if (a === 'import') { const f = $('#importFile', el); if (f) f.click(); return; }
+    if (a === 'importPdf') { const f = $('#importPdfFiles', el); if (f) f.click(); return; }
+    if (a === 'applyPdfBills') return applyPdfBills();
+    if (a === 'clearPdfBills') { pdfImportState = null; return handleRoute(); }
     if (a === 'restorePaste') {
       const box = $('[data-r=paste]', el);
       const text = box ? String(box.value || '') : '';
@@ -9109,6 +9609,12 @@ function renderData(el) {
   });
   const f = $('#importFile', el);
   if (f) f.onchange = (e) => importJSON(e.target.files && e.target.files[0]);
+  const fpdf = $('#importPdfFiles', el);
+  if (fpdf) fpdf.onchange = async (e) => {
+    const files = e.target.files;
+    if (files && files.length) { await readPdfFiles(files); handleRoute(); }
+    try { e.target.value = ''; } catch (err) {}
+  };
   updateInstallButton();
 }
 function download(name, text, type) {
@@ -9796,6 +10302,8 @@ function setDraftFromBill(inv) {
   return draft;
 }
 function getDraft() { return draft; }
+/* test seam: put a draft in place without opening the bill screen */
+function setDraft(d) { draft = d; return draft; }
 function commitBill(items, opts) {
   const o = opts || {};
   draft = draft || newDraft();
@@ -10095,6 +10603,9 @@ if (typeof window !== 'undefined') {
     openStockConvertSheet, billChecks, billCheckHtml, favouriteProducts, toggleFavourite,
     recentPartyPrices, repeatBillDraft, switchLineUnit, blankItem, invoiceToDraft,
     buildInvoiceFromDraft, packUnitPrice, packUnitCost, setDraftFromBill, getDraft, commitBill,
+    buildInvoicePdf, setDraft, newDraft,
+    readBillPdfText, backupFromPdfBills, pdfImportStateHtml, isoFromPrinted, parseBillLines,
+    applyPdfBills, readPdfFiles, pdfState: () => pdfImportState, renderData,
     blankPuItem, packRowProblems, readPackRows,
     deleteBill, newDraft,
     /* v5.2 — simple backup & restore */

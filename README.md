@@ -12,6 +12,12 @@ box written above the sheet it is supposed to hold. A purchase and a bill now
 open on the **box or bag**, never on the packet — and the sheet count can still
 be changed per batch on the line.
 
+**A printed bill is now a copy of the bill.** Every PDF the app writes is plain
+text, so **Backup & Restore → Bills from printed PDFs** can read the number,
+date, party, items, packing, rates, GST and total straight back off the page and
+add them to the app — even if the phone, or a restore, lost them. It merges and
+never moves stock.
+
 Carried over from 5.4: a sheet price you can type on each bill, latest-purchase
 cost for new bills, and a safe, reversible conversion for old stock.
 

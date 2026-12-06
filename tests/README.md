@@ -3,7 +3,7 @@
 Plain Node, **no dependencies**. Run them from the project folder before publishing.
 
 ```bash
-node tests/run-tests.js        # 151 checks · exit code 1 on any failure
+node tests/run-tests.js        # 253 checks · exit code 1 on any failure
 node tests/smoke-screens.js    # renders every screen; throws if any template breaks
 ```
 
@@ -27,6 +27,11 @@ node tests/smoke-screens.js    # renders every screen; throws if any template br
 | 14 | typing more sheets than a box switches to boxes, money unchanged |
 | 15 | a batch with a different sheet size on the line (box = 12 sheets = 168 packets) |
 | 16 | "was this stock counted in boxes?" is asked once, answered once, and never doubles stock |
+| 17 | the packing form catches a missing name/count, a duplicate, a typo, a loop, a box above its sheet |
+| 18 | a purchase and a bill start in the box / bag for 12×10, 14×14 and 24×5 packings |
+| 19 | the packing form can be filled in top to bottom; labels follow the row live |
+| 20 | a printed bill can be read back out of its own PDF, exactly |
+| 21 | Backup & Restore offers "Bills from printed PDFs"; it merges and never moves stock |
 
 ## How it works
 
