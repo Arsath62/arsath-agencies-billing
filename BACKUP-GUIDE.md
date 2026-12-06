@@ -58,6 +58,40 @@ expenses, stock, settings) is saved in **one `.json` file**. Nothing else can be
 
 ---
 
+## It now reminds you, and keeps a weekly copy by itself
+
+You asked for a weekly automatic backup. Here is exactly what the app can and
+cannot do — and why.
+
+**What it does by itself:** every time you save something, the app quietly
+checks whether a week has passed since its last automatic copy. If it has, it
+keeps one. It keeps the **last 4 weeks** on this phone, and throws away the
+older ones so your storage never fills up. These copies sit in
+**Backup & Restore → "Weekly automatic copies"**, and each one has a
+**Restore** button next to it. Going back to one is safe: your current data is
+copied first, and **Undo** appears in step 3.
+
+**What it cannot do:** write a file silently onto your phone every week. No
+website can do that — the phone blocks it, on purpose, so a website cannot
+fill your storage without asking. The weekly copies therefore live **inside
+the browser, on the same phone as your bills**. They protect you from a wrong
+edit, a bad restore, or a messy record. They do **not** protect you from a
+lost, broken or wiped phone.
+
+**So the app watches the one date that matters:** the last time a copy
+**left the phone** — a saved `.json` file, a shared backup, or copied backup
+text. When that is more than a week old, a yellow bar appears on the Home
+screen: *"Last backup off this phone: 9 days ago"*, with a one-tap
+**Save backup file** button. When it is a month old it turns red.
+
+> **The rule in one line:** the weekly copy is a spare inside the shop; the
+> `.json` file is the copy you keep at home. Keep both.
+
+Tap **Make one now** in that card if you have just finished a big change and
+do not want to wait for the week to be up.
+
+---
+
 ## STEP 2 — RESTORE (when data is lost, or on a new phone)
 
 1. **More → Backup & Restore**.
@@ -176,6 +210,37 @@ Its cost is left at the selling price, so its profit reads as zero until you
 re-price it. That is deliberate: a profit figure that was never recorded would
 be worse than an honest zero.
 
+### Purchase bills too
+
+**Purchase bills are printed the same way.** Open a purchase →
+**PDF** → the file is written into your Downloads, and it says
+*Purchase Bill* at the top instead of *Invoice*.
+
+Reading one back works exactly the same, and the app knows the difference
+between the two. But a purchase is **not** a sale, and it is handled
+differently in one important way:
+
+| | Sales bill | Purchase bill |
+|---|---|---|
+| What it does to stock | nothing | **adds the quantity** |
+| What it does to cost | nothing | **sets the real cost paid** |
+
+So before adding purchases the app asks you one question, with the **safe
+answer already selected**:
+
+> ☐ *Also add these quantities to stock — tick only if this phone has never
+> counted them*
+
+Leave it empty when the bills were entered on this phone before they were
+printed. That is the normal case, and it matters: **adding the same quantity
+twice silently inflates your stock**, and a wrong stock count is the mistake
+that costs money. Tick it only when you are bringing bills in from somewhere
+else. Cost still follows the latest purchase either way, because a purchase
+records what was really paid.
+
+A purchase bill that is already in the app is skipped completely — not its
+stock, not its cost — so pressing Add twice is safe.
+
 ### What it refuses to guess
 
 | Situation | What happens |
@@ -184,6 +249,8 @@ be worse than an honest zero.
 | a PDF from another program | *“This PDF is compressed…”* — re-print from the app |
 | a field missing on the page | it is listed (*“needs: party name”*) and that bill is not added |
 | the items do not add up to the printed total | the bill is flagged for you to check |
+| a purchase bill with no supplier name readable | it is listed (*“needs: supplier name”*) and not added |
+| a purchase already in the app | skipped entirely — stock, cost and ledger stay as they are |
 
 ### On a computer (optional)
 

@@ -846,6 +846,168 @@ section('21. Backup & Restore offers "Bills from printed PDFs"');
   ok(twice.warnings.some((w) => /repeats bill/.test(w)), 'and says so');
 }
 
+/* ============================================================ 22. PURCHASE PDFs */
+section('22. A purchase bill prints, reads back, and moves stock exactly once');
+{
+  const mk = () => ({ settings:{ businessName:'Arsath Agencies', addressLine1:'12, Big Street, Parrys',
+      pincode:'600001', mobile:'9876543210', gstin:'33ABCDE1234F1Z5', stateCode:'33', stateName:'Tamil Nadu' },
+    priceLists:[], customers:[],
+    suppliers:[{ id:'s1', name:'Depot Supplies', phone:'9444000111', address:'45, Godown Rd, Chennai', gstin:'33AAACS1111A1Z2' }],
+    products:[{ id:'p1', name:'Chips 280pks', rate:85, cost:70, gst:5, unit:'packet',
+      packs:[{ id:'a', name:'sheet', size:14, baseSize:14 },
+             { id:'b', name:'box', size:20, of:{ name:'sheet', size:14 }, baseSize:280 }],
+      stock:{ qty:0, moves:[] } }],
+    invoices:[], purchases:[], expenses:[], counters:{} });
+  const { ARSATH: A } = loadApp({ seed: mk() });
+
+  const pu = { purchaseNo:'PUR-0001', date:'2026-11-20', supplierId:'s1',
+    supplier:{ name:'Depot Supplies', phone:'9444000111', address:'45, Godown Rd, Chennai', gstin:'33AAACS1111A1Z2' },
+    items:[{ productId:'p1', name:'Chips 280pks', unit:'packet', hsn:'1905', qty:280, rate:80, gst:5,
+      unitMode:'pack', packName:'box', packSize:20, packBase:280, packOf:{ name:'sheet', size:14 },
+      packQty:1, packRate:22400 }],
+    /* saved purchases carry totals without a per-line breakdown — the writer
+       must recompute the tax rather than print zeros */
+    totals:{ subTotal:22400, totalGst:1120, charges:0, discount:0, grand:23520, qty:280 },
+    amountPaid:0, paymentMode:'Cash', notes:'' };
+
+  const pdf = A.buildPurchasePdf(pu);
+  ok(pdf && pdf.bytes && pdf.bytes.length > 500, 'a purchase bill produces a real PDF', (pdf.bytes||[]).length + ' bytes');
+  ok(/Purchase PUR-0001/.test(pdf.name), 'the file is named after the purchase', pdf.name);
+
+  const bin = Buffer.from(pdf.bytes).toString('latin1');
+  const bill = A.readBillPdfText(bin, 'PUR-0001.pdf');
+  eq(bill.kind, 'purchase', 'the reader knows it is a purchase bill');
+  eq(bill.invoiceNo, 'PUR-0001', 'it reads the purchase number');
+  eq(bill.date, '20-11-2026', 'and the date');
+  eq(bill.customer.name, 'Depot Supplies', 'and the supplier');
+  eq(bill.missing.length, 0, 'with nothing missing');
+  eq(bill.totals.grand, 23520, 'the total is exact');
+  eq(bill.totals.cgst, 560, 'CGST is the printed half of the 5%');
+  eq(bill.totals.sgst, 560, 'and SGST is the other half');
+  eq(bill.totals.cgst + bill.totals.sgst, 1120, 'together they are the whole tax');
+  eq(bill.items.length, 1, 'the one line is read');
+  ok(/1 box/.test(bill.items[0].pack.raw), 'including how it was packed', bill.items[0].pack.raw);
+
+  /* rebuilding must recover the real cost and move stock exactly once */
+  const built = A.purchasesFromPdfBills([bill]);
+  eq(built.purchases.length, 1, 'the PDF becomes one purchase');
+  eq(built.suppliers.length, 1, 'with its supplier');
+  eq(built.purchases[0].totals.grand, 23520, 'for the same money');
+  eq(built.purchases[0].items[0].unitCost, 80, 'and the real landed cost of 80 per packet');
+
+  /* THE SAFE DEFAULT: the stock was probably already counted on this phone,
+     so adding the purchase must NOT add the quantity a second time. */
+  A.setPdfMoveStock(false);
+  A.setPdfImportState({ bills:[bill], failed:[] });
+  const before = A.db.products[0].stock.qty;
+  const res = A.applyPdfBills();
+  eq(before, 0, 'stock starts empty');
+  eq(res.added.bought, 1, 'one purchase is added');
+  eq(res.added.movedStock, 0, 'but with the box empty the quantity is not counted again');
+  eq(A.db.products[0].stock.qty, 0, 'so stock is left exactly as it was');
+  eq(A.db.purchases.length, 1, 'the purchase is in the ledger');
+  eq(A.db.suppliers.length, 1, 'the existing supplier was reused, not duplicated');
+  eq(A.db.products[0].cost, 80, 'while cost still follows the price actually paid');
+
+  /* the same PDF added again must not double anything, even with stock on */
+  A.setPdfMoveStock(true);
+  A.setPdfImportState({ bills:[bill], failed:[] });
+  const again = A.applyPdfBills();
+  eq(again.added.bought, 0, 'the same purchase read twice is kept once');
+  eq(again.added.movedStock, 0, 'and moves no stock at all');
+  eq(A.db.products[0].stock.qty, 0, 'so a repeated PDF cannot inflate the count');
+  eq(A.db.purchases.length, 1, 'and no duplicate line appears in the ledger');
+  eq(A.db.products[0].cost, 80, 'and a skipped purchase does not rewrite the cost');
+
+  /* when the owner says the phone never counted it, stock DOES move — once */
+  {
+    const B = loadApp({ seed: mk() }).ARSATH;
+    B.setPdfMoveStock(true);
+    B.setPdfImportState({ bills:[bill], failed:[] });
+    const r2 = B.applyPdfBills();
+    eq(r2.added.movedStock, 1, 'with the box ticked the purchase moves stock');
+    eq(B.db.products[0].stock.qty, 280, 'by exactly the quantity bought');
+    eq(B.db.purchases[0]._stockApplied, true, 'and the purchase is marked as counted');
+    B.setPdfImportState({ bills:[bill], failed:[] });
+    B.applyPdfBills();
+    eq(B.db.products[0].stock.qty, 280, 'adding the same PDF again does not move it twice');
+  }
+
+  /* a sales bill must still go to sales, not to purchases */
+  const salePdf = A.buildInvoicePdf({ invoiceNo:'ARS-0001', date:'2026-11-25',
+    customer:{ name:'Murugan Stores', phone:'9000000000', address:'1, Main St', gstin:'' },
+    items:[{ name:'Chips 280pks', unit:'packet', hsn:'1905', qty:10, rate:85, gst:5 }],
+    totals:{ subTotal:850, totalGst:42.5, charges:0, discount:0, grand:892.5, qty:10 } });
+  const saleBill = A.readBillPdfText(Buffer.from(salePdf.bytes).toString('latin1'), 'ARS-0001.pdf');
+  eq(saleBill.kind, undefined, 'a sales bill is not mistaken for a purchase');
+  eq(saleBill.customer.name, 'Murugan Stores', 'and its party is still the customer');
+}
+
+/* ================================================= 23. WEEKLY AUTOMATIC BACKUP */
+section('23. A weekly copy is kept automatically and can be gone back to');
+{
+  const seed = () => ({ settings:{}, priceLists:[], customers:[], suppliers:[], products:[],
+    invoices:[{ id:'i1', invoiceNo:'ARS-1', date:'2026-11-01', customer:{ name:'A' },
+      items:[{ name:'X', qty:1, rate:10, gst:0 }], totals:{ grand:10, subTotal:10, totalGst:0 },
+      amountReceived:0, payments:[], status:'unpaid' }],
+    purchases:[], expenses:[], counters:{} });
+  const { ARSATH: A, win } = loadApp({ seed: seed() });
+
+  eq(A.weeklyBackups().length, 0, 'no copies before anything is saved');
+
+  const first = A.maybeWeeklyBackup();
+  eq(first.made, true, 'the first copy is made at once');
+  eq(A.weeklyBackups().length, 1, 'and it is on the phone');
+  eq(A.weeklyBackups()[0].counts.bills, 1, 'holding the bills that existed');
+  eq(A.weeklyBackups()[0].counts.parties, 0, 'and counts the parties that really exist');
+  ok(typeof A.weeklyBackups()[0].at === 'string' && !isNaN(Date.parse(A.weeklyBackups()[0].at)),
+    'with the time it was taken');
+
+  const second = A.maybeWeeklyBackup();
+  eq(second.made, false, 'a second copy is NOT made inside the same week');
+  eq(A.weeklyBackups().length, 1, 'so the phone does not fill up');
+
+  /* rotation: never more than the cap, and the newest survive */
+  for (let i = 0; i < A.WEEKLY_KEEP + 3; i++) A.maybeWeeklyBackup(true);
+  eq(A.weeklyBackups().length, A.WEEKLY_KEEP, 'the copies are capped at ' + A.WEEKLY_KEEP);
+  const stamps = A.weeklyBackups().map((w) => Date.parse(w.at));
+  ok(stamps.every((t, i) => i === 0 || t >= stamps[i - 1]), 'and they stay in date order');
+
+  /* going back to a weekly copy */
+  const at = A.weeklyBackups()[A.weeklyBackups().length - 1].at;
+  A.db.invoices.push({ id:'i2', invoiceNo:'ARS-2', date:'2026-11-09', customer:{ name:'B' },
+    items:[{ name:'X', qty:2, rate:10, gst:0 }], totals:{ grand:20, subTotal:20, totalGst:0 },
+    amountReceived:0, payments:[], status:'unpaid' });
+  A.saveDB();
+  eq(A.db.invoices.length, 2, 'two bills after the copy was taken');
+  const back = A.restoreWeekly(at);
+  eq(back.ok, true, 'the weekly copy restores');
+  eq(A.db.invoices.length, 1, 'putting the app back to that week');
+  ok(A.lastRestoreOf() && A.lastRestoreOf().before, 'and the restore before it is remembered for Undo');
+  const missing = A.restoreWeekly('1999-01-01T00:00:00.000Z');
+  eq(missing.ok, false, 'a copy that is not there cannot be restored');
+
+  /* the reminder: silent while fresh, loud when a copy is old */
+  A.markBackupTakenOff();
+  eq(A.backupReminder(), null, 'a fresh file copy means no nagging');
+  const old = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString();
+  win.localStorage.setItem('arsath_last_backup_off', old);
+  const nag = A.backupReminder();
+  ok(nag && nag.level === 'bad', 'a month without a file copy is flagged');
+  ok(/30 days/.test(nag.title), 'and says how long it has been', nag.title);
+
+  /* a full phone must never stop a bill being saved */
+  const realSet = win.localStorage.setItem.bind(win.localStorage);
+  win.localStorage.setItem = (k, v) => {
+    if (String(k).indexOf('arsath_weekly') >= 0) { const e2 = new Error('QuotaExceededError'); e2.name = 'QuotaExceededError'; throw e2; }
+    return realSet(k, v);
+  };
+  const failed = A.maybeWeeklyBackup(true);
+  eq(failed.made, false, 'a full phone refuses the weekly copy');
+  eq(A.saveDB(), true, 'but saving a bill still works');
+  win.localStorage.setItem = realSet;
+}
+
 /* ================================================================= summary */
 console.log('\n' + '─'.repeat(64));
 if (fail) {
