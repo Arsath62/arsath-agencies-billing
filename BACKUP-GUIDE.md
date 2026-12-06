@@ -1,5 +1,38 @@
 # 🔁 Backup & Restore — the simple version
 
+## I lost the bookmark / the app — are my bills gone?
+
+**No.** Your bills are not kept in the bookmark. They are kept **inside the
+browser, for that one web address**. A bookmark is only a shortcut to it.
+
+Open this again **on the same phone, in the same browser**:
+
+```
+https://arsath62.github.io/arsath-agencies-billing/
+```
+
+Everything is still there — every bill, party and product, exactly as you left
+it. **Bookmark it again** (Chrome menu ⋮ → ⭐; Safari → Share → Add to Home
+Screen) so it is one tap next time.
+
+> Use the **same browser**. Chrome and Safari on the same phone keep separate
+> data. If it was installed to the home screen, open that icon, not a new tab.
+
+**Then do this straight away:**
+
+1. **More → Backup & Restore → Save backup file (.json)** — keeps your *current*
+   data, including everything since the middle of last month.
+2. Keep that file somewhere off the phone (WhatsApp to yourself, Drive, email).
+3. Only if the app really is empty: **Choose backup file** and pick the file from
+   last month — then add the newer bills from your PDFs (see the last section,
+   *“The last safety net: your printed bills”*).
+
+**Never** clear the browser's site data / "Clear browsing data → Cookies and
+site data" for this site — that *is* what would delete the bills. Removing a
+bookmark does nothing to them.
+
+---
+
 **One file saves everything. One tap puts it back.**
 Everything (bills, parties, party rates, products, price lists, purchases, suppliers,
 expenses, stock, settings) is saved in **one `.json` file**. Nothing else can be restored.
@@ -105,3 +138,61 @@ bill lines are upgraded with the same totals they always had.
 * `tools/verify-backup.js` — re-runs that whole round-trip from the current source.
 * `tests/run-tests.js` §8 — proves a v5.4 backup restores boxes, sheets, typed sheet prices, the
   cost and the stock count, and that a **v5.3** file still restores with its exact totals.
+
+---
+
+## The last safety net: your printed bills
+
+Every bill the app prints is written as **plain text inside the PDF** — not a
+picture. That means each printed bill is a real copy of the bill: its number,
+date, party, items, packing, quantities, rates, GST and total can be read back
+out of the file.
+
+**If the phone is lost, or a restore goes wrong, the recent bills are not gone
+as long as you kept the PDFs.**
+
+### On the phone
+
+**More → Backup & Restore → “Bills from printed PDFs” → Choose bill PDFs**
+
+Pick as many PDFs as you like (WhatsApp, Files, Drive). The app reads each one
+and shows you exactly what it found **before** anything is changed:
+
+```
+ARS-0001 · 28-11-2026 · Murugan Stores
+2 items · ₹29,919.75
+```
+
+Check them against your papers, then tap **Add these bills**. It **merges** —
+nothing already in the app is deleted or changed:
+
+* a party with the same name is reused, not duplicated
+* an item with the same name is reused, not duplicated
+* a bill number + date already in the app is skipped, so pressing it twice is safe
+* **stock is not moved** — set the real count once in Stock → Opening
+
+A bill rebuilt this way carries the note *“Rebuilt from the printed PDF bill”*.
+Its cost is left at the selling price, so its profit reads as zero until you
+re-price it. That is deliberate: a profit figure that was never recorded would
+be worse than an honest zero.
+
+### What it refuses to guess
+
+| Situation | What happens |
+|---|---|
+| a scanned / photographed PDF | *“No text found in this PDF — it may be a photo or a scan.”* |
+| a PDF from another program | *“This PDF is compressed…”* — re-print from the app |
+| a field missing on the page | it is listed (*“needs: party name”*) and that bill is not added |
+| the items do not add up to the printed total | the bill is flagged for you to check |
+
+### On a computer (optional)
+
+The same reader is in `tools/` if you ever want to do a batch:
+
+```bash
+node tools/pdf-bills.js  Bills/                  # show what each PDF says
+node tools/pdf-to-backup.js Bills/ --out rebuilt.json
+node tools/roundtrip-check.js                    # prove the reader is exact
+```
+
+`rebuilt.json` is a normal backup file — put it on the phone and restore it.

@@ -2057,3 +2057,10 @@ html[data-dark="1"] .check-row{background:var(--surface)}
   .pack-def{grid-template-columns:1fr 1fr;gap:8px}
   .pack-def .field-of{grid-column:1 / -1}
 }
+
+/* bills read back from printed PDFs */
+.pdf-list{margin:10px 0 4px;display:flex;flex-direction:column;gap:7px}
+.pdf-found{background:#f7f9fb;border:1px solid #e3e8ee;border-radius:11px;padding:9px 11px;font-size:13.5px;line-height:1.45}
+.pdf-found b{color:#0f172a}
+.pdf-found .sub{display:block;color:#64748b;font-size:12px;margin-top:2px}
+.pdf-found .pdf-bad{display:block;color:#b91c1c;font-size:12px;margin-top:3px}

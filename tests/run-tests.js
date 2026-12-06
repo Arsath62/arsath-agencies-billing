@@ -727,6 +727,125 @@ section('19. The packing form can be filled in from top to bottom');
     'the same packing written in the right order is accepted');
 }
 
+/* =============================================================== 20. BILLS BACK FROM PDF
+   The shop keeps a PDF of every bill. Those PDFs are the last copy if the
+   phone dies — so reading a bill back out of its own print must be exact, and
+   the rebuilt file must be one the app itself accepts. */
+section('20. A printed bill can be read back, exactly');
+{
+  const fs = require('fs');
+  const path = require('path');
+  const { readBillPdf, parsePackText } = require('../tools/pdf-bills');
+  const { buildBackup } = require('../tools/pdf-to-backup');
+
+  const src = fs.readFileSync(path.join(__dirname, '..', 'example-bill-sheets-and-boxes.pdf'));
+  const bill = readBillPdf(src, 'example');
+
+  eq(bill.invoiceNo, 'ARS-0001', 'the invoice number is read');
+  eq(bill.date, '28-11-2026', 'the date is read');
+  eq(bill.customer.name, 'Murugan Stores', 'the party name is read');
+  eq(bill.customer.phone, '9876500000', 'the party phone is read');
+  eq(bill.seller.name, 'Arsath Agencies', 'the shop name is read');
+  eq(bill.seller.gstin, '33ABCDE1234F1Z5', 'the shop GSTIN is read');
+  eq(bill.items.length, 2, 'both items are read');
+  eq(bill.totals.grand, 29919.75, 'the printed total is read');
+  eq(bill.totals.taxable, 28495, 'the taxable total is read');
+  eq(bill.missing.length, 0, 'nothing is reported missing');
+
+  const [a, b] = bill.items;
+  eq(a.rate, 81.36, 'item 1 price per packet');
+  eq(a.qty, 70, 'item 1 quantity in packets');
+  eq(a.taxable, 5695, 'item 1 taxable amount');
+  eq(a.cgst, 142.38, 'item 1 CGST');
+  eq(a.sgst, 142.37, 'item 1 SGST');
+  eq(a.amount, 5979.75, 'item 1 line total');
+  eq(a.hsn, '1905', 'item 1 HSN');
+  eq(b.qty, 280, 'item 2 quantity in packets');
+  eq(b.rate, 81.43, 'item 2 price per packet');
+  eq(b.amount, 23940, 'item 2 line total');
+  ok(/box x20 sheets of 14 packets = 280 packet/.test(b.pack.raw),
+    'a pack description wrapped over two lines is joined back together', b.pack.raw);
+
+  /* the packing sentences the app prints */
+  const p1 = parsePackText('5 sheets x14 packets = 70 packet');
+  eq(p1.packs, 5, 'pack text: 5 packs'); eq(p1.per, 14, 'pack text: 14 inside');
+  const p2 = parsePackText('2.5 boxes x20 sheets of 14 packets = 700 packets');
+  eq(p2.packs, 2.5, 'pack text: a part box'); eq(p2.base, 700, 'pack text: 700 packets');
+
+  /* the rebuilt file must load in the real app and keep every rupee */
+  const { backup, warnings } = buildBackup([bill]);
+  const { ARSATH: R } = loadApp({ seed: backup });
+  eq(R.db.invoices.length, 1, 'the app accepts the rebuilt file');
+  eq(R.db.invoices[0].totals.grand, 29919.75, 'and the total survives');
+  eq(R.db.invoices[0].totals.totalGst, 1424.75, 'and so does the GST');
+  eq(R.db.invoices[0].customer.name, 'Murugan Stores', 'and the party');
+  eq(warnings.length, 0, 'with no warnings');
+  ok(R.db.products.every((p) => p.stock.qty === 0),
+    'a rebuilt bill does NOT move stock — the count is set once, by the owner');
+
+  /* a re-printed bill is the same bill, not a second sale */
+  const twice = buildBackup([bill, readBillPdf(src, 'reprint.pdf')]);
+  eq(twice.backup.invoices.length, 1, 'the same bill printed twice is kept once');
+  ok(twice.warnings.some((w) => /repeats bill ARS-0001/.test(w)), 'and says so');
+
+  /* a file that cannot be read says why, rather than guessing */
+  let err = null;
+  try { readBillPdf(Buffer.from('not a pdf'), 'x.pdf'); } catch (e) { err = e; }
+  ok(err && /No text found/.test(err.message), 'a non-PDF is refused with a plain reason',
+    err && err.message);
+}
+
+/* =============================================================== 21. THE PDF CARD IN THE APP
+   The reader above is the tool; this is the button the owner actually taps on
+   the phone. It must be on the Backup & Restore screen and it must MERGE, never
+   replace, and never move stock. */
+section('21. Backup & Restore offers "Bills from printed PDFs"');
+{
+  const fs = require('fs');
+  const path = require('path');
+  const { ARSATH: A } = loadApp({ seed: seedWithChips() });
+
+  const fake = { innerHTML:'', addEventListener(){}, querySelector(){ return null; }, querySelectorAll(){ return []; } };
+  A.renderData(fake);
+  ok(fake.innerHTML.indexOf('Bills from printed PDFs') >= 0, 'the card is on the screen');
+  ok(fake.innerHTML.indexOf('data-act="importPdf"') >= 0, 'with a "Choose bill PDFs" button');
+  ok(fake.innerHTML.indexOf('id="importPdfFiles"') >= 0, 'and a real file input');
+  ok(/never deletes anything/i.test(fake.innerHTML), 'and says it only adds, never replaces');
+
+  /* the reader inside the app must agree with the standalone tool, byte for byte */
+  const bin = fs.readFileSync(path.join(__dirname, '..', 'example-bill-sheets-and-boxes.pdf')).toString('latin1');
+  const mine = A.readBillPdfText(bin, 'example.pdf');
+  const tool = require('../tools/pdf-bills').readBillPdf(bin, 'example.pdf');
+  eq(mine.invoiceNo, tool.invoiceNo, 'the app and the tool read the same invoice number');
+  eq(mine.totals.grand, tool.totals.grand, 'and the same total');
+  eq(mine.items.length, tool.items.length, 'and the same number of items');
+  eq(mine.customer.name, tool.customer.name, 'and the same party');
+
+  /* adding them merges: an existing party is reused, not duplicated */
+  const partiesBefore = A.db.customers.length;
+  const billsBefore = A.db.invoices.length;
+  const built = A.backupFromPdfBills([mine]);
+  eq(built.backup.invoices.length, 1, 'one PDF becomes one bill');
+  eq(built.warnings.length, 0, 'with no warnings');
+  ok(built.backup.products.every((p) => p.stock.qty === 0), 'and no stock is invented');
+
+  /* a rebuilt bill carries no pack fields, so the app cannot rewrite its money */
+  const line = built.backup.invoices[0].items[0];
+  eq(line.unitMode, undefined, 'a rebuilt line is not a pack line');
+  /* 5,695 ÷ 70 = 81.357142…, which is what the bill was built from; the page
+     prints it rounded to 81.36. Keeping the exact figure is what makes the
+     rebuilt bill add up to the same rupee. */
+  ok(Math.abs(line.rate - 5695 / 70) < 1e-9,
+    'its rate is the exact taxable ÷ qty, not the rounded print', String(line.rate));
+  ok(Math.abs(A.calcLine(line.qty, line.rate, line.gst, line.cost).taxable - 5695) < 0.01,
+    'so the rebuilt line lands on the printed taxable amount');
+
+  /* the same PDF twice must not double the bills */
+  const twice = A.backupFromPdfBills([mine, mine]);
+  eq(twice.backup.invoices.length, 1, 'the same bill read twice is kept once');
+  ok(twice.warnings.some((w) => /repeats bill/.test(w)), 'and says so');
+}
+
 /* ================================================================= summary */
 console.log('\n' + '─'.repeat(64));
 if (fail) {
