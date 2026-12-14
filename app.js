@@ -84,7 +84,7 @@ function initials(name) {
 }
 
 /* Software credit — shown on every customer bill and inside the app */
-const APP_VERSION = '5.7';   /* + weekly automatic copies, + purchase bills print & read back */   // visible in the app so an old hosted copy is obvious
+const APP_VERSION = '5.8';   /* + trading A/c, UPI link, ageing, purchase share, update button */   // visible in the app so an old hosted copy is obvious
 const APP_CREDIT = { by: 'Mr. Arsathkhan', line: 'Billing software designed by Mr. Arsathkhan', mono: 'AK' };
 const OLD_DEFAULT_NOTE = 'Goods once sold will not be taken back. Interest @18% p.a. will be charged on overdue bills.';
 const NEW_DEFAULT_NOTE = 'Kindly verify the quantity and condition of goods at the time of delivery. Payment is requested on or before the due date. Please quote the invoice number in all correspondence.';
@@ -284,6 +284,8 @@ const DEFAULT_SETTINGS = {
   defaultMarginPct: 20,          // used to estimate cost price when none is entered
   lowStockAlert: 10,             // default low-stock warning level
   countryCode: '91',             // for WhatsApp links
+  upiId: '',                     // e.g. arsath@okicici — turns on the "Pay by UPI" line
+  upiName: '',                   // name shown in the payer's UPI app (defaults to the business name)
   showTaxPayable: false,         // optional per-bill tax-payable field
   taxPayableLabel: 'Tax Payable',
   showProfitPopup: true,         // internal profit/loss popup after saving a bill
@@ -1509,7 +1511,219 @@ function pAndL(from, to) {
     purchase: purchase
   };
 }
+
+/* =====================================================================
+   3b. TRADING ACCOUNT — profit from what you PAID and what you SOLD it for
+   ---------------------------------------------------------------------
+   The bill-wise P&L (pAndL) answers "what did each bill earn, at the cost
+   written on that bill". This one answers the shopkeeper's question:
+
+        Sales  −  Cost of goods sold  =  Gross profit
+
+   where the cost of goods sold is built the way a trading account is
+   always built:  OPENING STOCK + PURCHASES − CLOSING STOCK.
+
+   So it is driven by the real purchase prices (landed cost, freight
+   included, GST excluded because it is input credit) and the real selling
+   prices — not by whatever cost happened to sit on a bill when it was
+   saved. If a bill was priced before its purchase was entered, this is the
+   figure that corrects it.
+   ===================================================================== */
+
+/* The landed cost of one saved purchase line, in money (GST excluded).
+   netValue = taxable + freight share − discount share, written by
+   calcPurchaseTotals. Older / rebuilt purchases fall back to unitCost. */
+function purchaseLineCost(it) {
+  const nv = num(it && it.netValue);
+  if (nv > 0) return nv;
+  const uc = num(it && it.unitCost);
+  if (uc > 0 && num(it && it.qty) > 0) return r2(uc * num(it.qty));
+  const tx = num(it && it.taxable);
+  if (tx > 0) return tx;
+  return r2(num(it && it.qty) * num(it && it.rate));
+}
+
+/* Stock quantity of one item on a date, rebuilt from today's count and the
+   movement ledger. The CURRENT count is the truth; every movement after the
+   date is simply added back. Moves are kept newest-last and trimmed to the
+   newest 400, so "after the date" is always the part that is still there. */
+function stockAtISO(p, iso, strictlyBefore) {
+  const cur = stockQty(p);
+  const moves = (p && p.stock && Array.isArray(p.stock.moves)) ? p.stock.moves : [];
+  let later = 0;
+  moves.forEach((m) => {
+    if (!m || !m.date) return;
+    if (strictlyBefore ? (m.date >= iso) : (m.date > iso)) later += num(m.delta);
+  });
+  return r2(cur - later);
+}
+
+/* Weighted-average purchase price of an item as at a date (landed cost, GST
+   excluded) — every purchase on or before that date, by quantity. Falls back
+   to the latest landed cost, then the entered cost price. */
+function avgCostAsOf(p, iso) {
+  if (!p) return 0;
+  let qty = 0, value = 0;
+  db.purchases.forEach((pu) => {
+    if (iso && String(pu.date || '') > iso) return;
+    (pu.items || []).forEach((it) => {
+      if (it.productId !== p.id) return;
+      qty += num(it.qty); value += purchaseLineCost(it);
+    });
+  });
+  if (qty > 0 && value > 0) return r2(value / qty);
+  const ec = r2(effectiveCost(p));
+  return ec > 0 ? ec : r2(num(p.cost));
+}
+/* today's weighted-average cost (used for stock values on screen) */
+function avgCostOf(p) { return avgCostAsOf(p, ''); }
+
+function tradingPL(from, to) {
+  const inv = invoicesBetween(from, to);
+  const pus = purchasesBetween(from, to);
+
+  /* ---- the trading account, top to bottom ---- */
+  let salesGross = 0, discount = 0, bills = 0;
+  inv.forEach((iv) => {
+    const t = totalsOf(iv);
+    salesGross += num(t.subTotal);
+    discount += num(t.discount);
+    bills++;
+  });
+  salesGross = r2(salesGross); discount = r2(discount);
+  const salesNet = r2(salesGross - discount);
+
+  /* purchases in the period, at landed cost (GST excluded) */
+  let purchasesValue = 0, purchasesQty = 0, purchaseBills = 0, purchasesGst = 0;
+  pus.forEach((pu) => {
+    purchaseBills++;
+    purchasesGst += num(pu.totals && pu.totals.totalGst);
+    (pu.items || []).forEach((it) => {
+      purchasesValue += purchaseLineCost(it);
+      purchasesQty += num(it.qty);
+    });
+  });
+  purchasesValue = r2(purchasesValue); purchasesQty = r2(purchasesQty); purchasesGst = r2(purchasesGst);
+
+  /* Stock at cost on both ends. Opening is valued at the purchase average as
+     at the START of the period, closing at the average as at the END, so a
+     price paid during the period only touches the stock it actually bought. */
+  let openingStock = 0, closingStock = 0, stockUnitsClose = 0;
+  const openAvg = {}, closeAvg = {};
+  db.products.forEach((p) => {
+    const co = avgCostAsOf(p, shiftISO(from, -1));
+    const cc = avgCostAsOf(p, to);
+    openAvg[p.id] = co; closeAvg[p.id] = cc;
+    const openQty = stockAtISO(p, from, true);
+    const closeQty = stockAtISO(p, to, false);
+    openingStock += openQty * co;
+    closingStock += closeQty * cc;
+    stockUnitsClose += closeQty;
+  });
+  openingStock = r2(openingStock); closingStock = r2(closingStock);
+  stockUnitsClose = r2(stockUnitsClose);
+
+  const cogs = r2(openingStock + purchasesValue - closingStock);
+  const grossProfit = r2(salesNet - cogs);
+  const billExpenses = billExpensesBetween(from, to).total;
+  const overheads = expenseSum(expensesBetween(from, to));
+  const totalExpenses = r2(billExpenses + overheads);
+  const netProfit = r2(grossProfit - totalExpenses);
+
+  /* ---- item by item: what you paid vs what you sold it for ----
+     The cost basis here is the SAME one the account above used, or the two
+     would disagree: cost of goods AVAILABLE for sale (opening stock +
+     purchases in the period) ÷ the quantity available. A line's profit then
+     sums exactly to the trading account's gross profit. */
+  const map = {};
+  const slot = (key, name, unit) => {
+    if (!map[key]) map[key] = { productId: null, name: name, unit: unit || 'pcs',
+      openQty: 0, openValue: 0, buyQty: 0, buyValue: 0, sellQty: 0, sellValue: 0, soldBills: 0, buyBills: 0 };
+    return map[key];
+  };
+  db.products.forEach((p) => {
+    const r = slot('p:' + p.id, p.name, p.unit);
+    r.productId = p.id;
+    const oq = stockAtISO(p, from, true);
+    r.openQty = oq; r.openValue = r2(oq * (openAvg[p.id] || 0));
+  });
+  pus.forEach((pu) => (pu.items || []).forEach((it) => {
+    const key = it.productId ? ('p:' + it.productId) : ('n:' + String(it.name || 'Item').trim().toLowerCase());
+    const r = slot(key, it.name || 'Item', it.unit);
+    r.buyQty += num(it.qty); r.buyValue += purchaseLineCost(it); r.buyBills++;
+  }));
+  inv.forEach((iv) => (iv.items || []).forEach((it) => {
+    const key = it.productId ? ('p:' + it.productId) : ('n:' + String(it.name || 'Item').trim().toLowerCase());
+    const r = slot(key, it.name || 'Item', it.unit);
+    const c = calcLine(it.qty, it.rate, it.gst, it.cost, !!(iv.taxInclusive || (iv.totals && iv.totals.taxInclusive)));
+    r.sellQty += num(it.qty); r.sellValue += c.taxable; r.soldBills++;
+  }));
+
+  const rows = Object.keys(map).map((k) => {
+    const r = map[k];
+    const p = r.productId ? productById(r.productId) : null;
+    const availQty = r.openQty + r.buyQty;
+    const availValue = r.openValue + r.buyValue;
+    const buyRate = availQty > 0 ? r2(availValue / availQty) : (p ? (closeAvg[p.id] || 0) : 0);
+    const sellRate = r.sellQty > 0 ? r2(r.sellValue / r.sellQty) : (p ? r2(num(p.rate)) : 0);
+    const unitMargin = r2(sellRate - buyRate);
+    const profit = r.sellQty > 0 ? r2(r.sellValue - r.sellQty * buyRate) : 0;
+    return {
+      productId: r.productId, name: r.name, unit: r.unit || 'pcs',
+      openQty: r2(r.openQty), openValue: r2(r.openValue),
+      buyQty: r2(r.buyQty), buyValue: r2(r.buyValue), buyRate: r2(buyRate),
+      sellQty: r2(r.sellQty), sellValue: r2(r.sellValue), sellRate: r2(sellRate),
+      soldBills: r.soldBills, buyBills: r.buyBills,
+      unitMargin: unitMargin, marginPct: sellRate > 0 ? safePct(unitMargin, sellRate) : 0,
+      profit: profit, profitPct: r.sellValue > 0 ? safePct(profit, r.sellValue) : 0,
+      stock: p ? stockQty(p) : 0,
+      loss: r.sellQty > 0 && unitMargin < 0
+    };
+  }).filter((r) => r.buyQty > 0 || r.sellQty > 0 || r.stock !== 0);
+  rows.sort((a, b) => (b.profit - a.profit) || (b.sellValue - a.sellValue));
+
+  /* the bill-wise P&L's gross profit, so the two views can be compared */
+  const book = pAndL(from, to);
+  return {
+    from: from, to: to, bills: bills,
+    salesGross: salesGross, discount: discount, salesNet: salesNet,
+    openingStock: openingStock, purchases: purchasesValue, purchasesQty: purchasesQty,
+    purchaseBills: purchaseBills, purchasesGst: purchasesGst,
+    closingStock: closingStock, stockUnitsClose: stockUnitsClose,
+    cogs: cogs, grossProfit: grossProfit, grossMargin: safePct(grossProfit, salesNet),
+    billExpenses: r2(billExpenses), overheads: r2(overheads), totalExpenses: totalExpenses,
+    netProfit: netProfit, netMargin: safePct(netProfit, salesNet),
+    bookGross: r2(book.grossProfit), bookNet: r2(book.netProfit),
+    basisNote: 'Stock is valued at weighted-average purchase price; GST is excluded from both sides.',
+    rows: rows
+  };
+}
+
 function purchaseDueOf(pu) { return r2(Math.max(0, num(pu.totals && pu.totals.grand) - num(pu.amountPaid))); }
+/* ---- receivables ageing -------------------------------------------------
+   The standard way to read a ledger: how old is the money I am still owed?
+   Each unpaid bill goes into the bucket its age falls in (0–30, 31–60,
+   61–90, 90+ days). Part-paid bills count for what is still due, not the
+   whole bill — an ageing report over the invoice value would overstate it. */
+function ageingBuckets(list) {
+  const today = todayISO();
+  const buckets = [
+    { id:'0-30',  label:'0–30 days',  from:0,  to:30,      amount:0, bills:0 },
+    { id:'31-60', label:'31–60 days', from:31, to:60,      amount:0, bills:0 },
+    { id:'61-90', label:'61–90 days', from:61, to:90,      amount:0, bills:0 },
+    { id:'90+',   label:'90+ days',   from:91, to:Infinity, amount:0, bills:0 }
+  ];
+  let total = 0, count = 0;
+  (list || db.invoices).forEach((iv) => {
+    const due = dueOf(iv);
+    if (due <= 0) return;
+    const days = Math.max(0, Math.floor((parseISO(today) - parseISO(iv.date || today)) / 864e5));
+    const b = buckets.find((x) => days >= x.from && days <= x.to) || buckets[0];
+    b.amount = r2(b.amount + due); b.bills += 1;
+    total = r2(total + due); count += 1;
+  });
+  return { buckets: buckets, total: total, bills: count };
+}
 const dayPL = (date) => pAndL(date, date);
 
 /* ---- margin report: purchase rate vs selling rate, item by item ---- */
@@ -1801,6 +2015,7 @@ const SCREENS = {
   stockitem:    { title:'Item Stock',        sub:'Ledger, cost & movement',       nav:'more',     render: renderStock, hideNav:true },
   expenses:     { title:'Expense Book',      sub:'Overheads + bill expenses',     nav:'more',     render: renderExpenses },
   margins:      { title:'Margin Report',     sub:'Purchase rate vs selling rate', nav:'more',     render: renderMargins },
+  trading:      { title:'Trading A/c',        sub:'Buys, sells, stock & profit',    nav:'more',     render: renderTrading },
   month:        { title:'Month Report',      sub:'Sales · profit · expenses',     nav:'more',     render: renderMonth },
   more:         { title:'More',              sub:'Every screen in one place',     nav:'more',     render: renderMore },
   report:       { title:"Today's Report",    sub:'Sales, tax, profit & expenses', nav:'more',     render: renderReport },
@@ -2119,9 +2334,22 @@ function renderHome(el) {
   /* A backup that never leaves the phone is not a backup. Say so, in plain
      words, but only when it is true — no nagging when a copy is recent. */
   const bkRemind = backupReminder();
+  /* A newer build on the server is worth one line — the phone keeps the old
+     screen until the app is refreshed, and that is easy to mistake for "the
+     update did not work". */
+  const upd = (typeof updateCheck !== 'undefined' && updateCheck.state === 'available') ? updateCheck : null;
   el.innerHTML =
     /* If boot had to fall back to the automatic safety copy, say so loudly and once.
        Silent recovery would leave the owner wondering why the numbers looked older. */
+    (upd
+      ? '<div class="notice teal" style="margin-bottom:13px">' + svgIcon('refresh') +
+          '<div><b>New version ' + esc(upd.found) + ' is ready.</b>' +
+          '<div class="sub">You are on ' + esc(APP_VERSION) + '. Updating only refreshes the app — your bills stay.</div></div>' +
+          '<div class="btn-row" style="margin-top:10px">' +
+            '<button class="btn btn-sm btn-teal" data-act="homeUpdate">' + svgIcon('refresh') + ' Update now</button>' +
+            '<button class="btn btn-sm btn-outline" data-go="#/data">Later</button>' +
+          '</div></div>'
+      : '') +
     (bkRemind
       ? '<div class="notice ' + (bkRemind.level === 'bad' ? 'red' : 'gold') + '" style="margin-bottom:13px">' +
           svgIcon('alert') + '<div><b>' + esc(bkRemind.title) + '</b>' +
@@ -2232,6 +2460,7 @@ function renderHome(el) {
     const a = act.dataset.act;
     if (a === 'homeExport') { exportJSON(); markBackupTakenOff(); handleRoute(); return; }
     if (a === 'goBackup') { location.hash = '#/data'; return; }
+    if (a === 'homeUpdate') { applyAppUpdate(); return; }
     if (a === 'homeDismissRecovery') { clearRecoveryNotice(); handleRoute(); return; }
     if (a === 'sample') loadSample(true);
     if (a === 'newBill') { newDraft(); location.hash = '#/bill/new'; return; }
@@ -2750,6 +2979,10 @@ function settingsFormHtml(s) {
     '<div class="grid-2">' +
       '<div class="field"><label>GSTIN</label><input class="control" data-k="gstin" value="' + esc(s.gstin) + '" style="text-transform:uppercase"></div>' +
       '<div class="field"><label>WhatsApp Country Code</label><input class="control num" data-k="countryCode" inputmode="numeric" value="' + esc(s.countryCode) + '"><div class="hint">India = 91</div></div>' +
+      '<div class="field"><label>UPI ID <small style="font-weight:600;color:var(--muted)">(optional)</small></label>' +
+        '<input class="control" data-k="upiId" value="' + esc(s.upiId || '') + '" placeholder="yourname@okicici" autocapitalize="off" spellcheck="false">' +
+        '<div class="hint">Adds a <b>Pay by UPI</b> link on every shared bill &amp; reminder. Leave blank for none.</div></div>' +
+      '<div class="field"><label>UPI Name</label><input class="control" data-k="upiName" value="' + esc(s.upiName || '') + '" placeholder="' + esc(s.businessName || 'ARSATH AGENCIES') + '"><div class="hint">The name the payer sees in GPay / PhonePe.</div></div>' +
     '</div>' +
     '<div class="grid-3">' +
       '<div class="field"><label>Invoice Prefix</label><input class="control" data-k="invoicePrefix" value="' + esc(s.invoicePrefix) + '" style="text-transform:uppercase"></div>' +
@@ -2824,6 +3057,10 @@ function renderSettings(el) {
     out.purchasePrefix = (String(out.purchasePrefix || 'PUR').toUpperCase().replace(/[^A-Z0-9]/g, '')) || 'PUR';
     out.taxPayableLabel = String(out.taxPayableLabel || 'Tax Payable').trim() || 'Tax Payable';
     out.lowStockAlert = Math.max(0, r2(num(out.lowStockAlert)));
+    /* a UPI ID is typed once and copied forever — take it as pasted, just
+       trimmed of spaces and lower-cased, because the apps show it that way */
+    out.upiId = String(out.upiId || '').replace(/\s+/g, '').toLowerCase();
+    out.upiName = String(out.upiName || '').trim();
     delete out.showProfitOnInvoice;
     return out;
   };
@@ -5416,6 +5653,7 @@ function renderInvoice(el, params) {
           '<button class="btn btn-sm btn-ghost" data-act="repeat">' + svgIcon('refresh') + ' Repeat bill</button>' +
           '<button class="btn btn-sm btn-ghost" data-act="duplicate">' + svgIcon('copy') + ' Duplicate</button>' +
           (custOf(inv).phone ? '<button class="btn btn-sm btn-green" data-act="wa">' + svgIcon('whatsapp') + ' WhatsApp</button>' : '') +
+          (dueOf(inv) > 0 && upiConfigured() ? '<button class="btn btn-sm btn-violet" data-act="upiPay">' + svgIcon('rupee') + ' Pay by UPI</button>' : '') +
           '<button class="btn btn-sm btn-danger" data-act="del">' + svgIcon('trash') + '</button>' +
         '</div></div>' +
 
@@ -5447,6 +5685,7 @@ function renderInvoice(el, params) {
     if (a === 'saveNow') { sessionPreview = null; location.hash = '#/bill/' + (draft && draft.id ? draft.id : 'new'); return; }
     if (a === 'edit') { draft = invoiceToDraft(inv); persistDraft(); location.hash = '#/bill/' + inv.id; return; }
     if (a === 'collect') return openCollectModal(inv);
+    if (a === 'upiPay') return openUpiPaySheet(inv);
     if (a === 'repeat') {
       if (await confirmBox('Repeat this bill?', 'Items and prices from ' + inv.invoiceNo + ' are copied into a NEW bill.\n' +
         'Quantities start at 0, and today\'s purchase cost is used for profit — this bill stays exactly as it is.', 'Repeat')) {
@@ -6030,6 +6269,86 @@ function savePurchasePdf(pu) {
     downloadBlob(pdf.name, new Blob([pdf.bytes], { type:'application/pdf' }));
   } catch (err) { reportCrash('savePurchasePdf', err); toast('Could not build the purchase PDF', 'bad'); }
 }
+/* A purchase bill as plain text — for the supplier's WhatsApp. Same idea as
+   invoiceText: no cost, profit or internal figure ever leaves the phone on a
+   customer/supplier copy; a purchase bill is OUR record, so it only says what
+   was bought, how much and what was paid. */
+function purchaseText(pu) {
+  const s = db.settings, t = pu.totals || {};
+  const sup = pu.supplier || {};
+  const L = [];
+  L.push('*PURCHASE BILL* — ' + String(pu.purchaseNo || ''));
+  L.push('*' + (s.businessName || 'ARSATH AGENCIES') + '*');
+  if (s.mobile) L.push('Ph: ' + s.mobile);
+  L.push('');
+  L.push('Purchase No: ' + pu.purchaseNo);
+  L.push('Date: ' + fmtDate(pu.date));
+  L.push('Supplier: ' + (sup.name || 'Supplier') + (sup.phone ? ' (' + sup.phone + ')' : ''));
+  L.push('');
+  L.push('Items:');
+  (pu.items || []).forEach((it, i) => {
+    const q = num(it.qty);
+    L.push((i + 1) + '. ' + it.name + ' — ' + q + ' ' + (it.unit || 'pcs') +
+      ' × ₹' + (num(it.rate) ? num(it.rate).toFixed(2) : '0.00') +
+      ' +GST ' + num(it.gst) + '% = ₹' + r2(num(it.taxable) + num(it.gstAmt || 0)).toFixed(2));
+  });
+  L.push('');
+  L.push('Sub Total: ₹' + r2(num(t.subTotal)).toFixed(2));
+  L.push('Total GST: ₹' + r2(num(t.totalGst)).toFixed(2));
+  if (num(t.charges) > 0) L.push('Freight / charges: ₹' + r2(num(t.charges)).toFixed(2));
+  if (num(t.discount) > 0) L.push('Discount: −₹' + r2(num(t.discount)).toFixed(2));
+  L.push('*GRAND TOTAL: ₹' + r2(num(t.grand)).toFixed(2) + '*');
+  L.push('Paid: ₹' + r2(num(pu.amountPaid)).toFixed(2) + ' · Balance: ₹' + purchaseDueOf(pu).toFixed(2));
+  L.push('');
+  L.push('_Goods received note — not a tax invoice._');
+  return L.join('\n');
+}
+/* Share the purchase bill PDF (Android Chrome / iOS Safari). Falls back to the
+   same text-then-save path a sales bill takes when file sharing is missing. */
+async function sharePurchasePdf(pu) {
+  let pdf = null;
+  try { pdf = buildPurchasePdf(pu); } catch (err) { reportCrash('buildPurchasePdf', err); }
+  if (pdf && typeof navigator !== 'undefined' && navigator.share && typeof File !== 'undefined') {
+    try {
+      const file = new File([pdf.bytes], pdf.name, { type: 'application/pdf' });
+      const can = navigator.canShare ? navigator.canShare({ files: [file] }) : true;
+      if (can) {
+        await navigator.share({ files: [file], title: pdf.title,
+          text: 'Purchase Bill ' + pu.purchaseNo + ' from ' + ((pu.supplier || {}).name || 'supplier') });
+        return;
+      }
+    } catch (err) { if (err && err.name === 'AbortError') return; }
+  }
+  if (pdf) {
+    /* no file sharing: save the named PDF so the owner can attach it in WhatsApp */
+    try {
+      downloadBlob(pdf.name, new Blob([pdf.bytes], { type: 'application/pdf' }));
+      toast('Saved ' + pdf.name + ' — attach it in WhatsApp', 'ok');
+      return;
+    } catch (err) { reportCrash('downloadBlob', err); }
+  }
+  /* last resort: the plain-text version */
+  const text = purchaseText(pu);
+  const phone = waNumber((pu.supplier || {}).phone);
+  if (navigator.share) {
+    try { await navigator.share({ title: purchaseDocTitle(pu), text }); return; }
+    catch (err) { if (err && err.name === 'AbortError') return; }
+  }
+  if (phone) { window.open(waLink(text, phone), '_blank'); return; }
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    try { await navigator.clipboard.writeText(text); toast('Purchase bill copied — paste it in WhatsApp', 'ok'); return; } catch (e) {}
+  }
+  const m = openModal(sheet('Share Purchase Bill', 'Copy this text and send it on WhatsApp or SMS',
+    '<textarea class="control" rows="14" readonly style="font-size:12.5px;line-height:1.65">' + esc(text) + '</textarea>',
+    '<div class="modal-foot"><button class="btn btn-outline" data-act="close">Close</button>' +
+    '<button class="btn btn-green" data-act="copy">' + svgIcon('copy') + ' Copy Text</button></div>'));
+  m.addEventListener('click', (e) => {
+    const act = e.target.closest('[data-act]'); if (!act) return;
+    if (act.dataset.act === 'close') return closeModal();
+    const ta = $('textarea', m); if (ta) ta.select();
+    try { document.execCommand('copy'); toast('Copied to clipboard', 'ok'); } catch (err) { toast('Long-press the text and copy manually', 'bad'); }
+  });
+}
 
 function saveInvoicePdf(inv) {
   try {
@@ -6100,6 +6419,10 @@ function invoiceText(inv) {
   L.push(amountInWords(t.grand));
   L.push('');
   L.push('Payment: ' + STATUS[inv.status].label + ' · Received ₹' + num(inv.amountReceived).toFixed(2) + ' · Balance ₹' + dueOf(inv).toFixed(2));
+  /* a UPI link only makes sense while money is still owed */
+  if (dueOf(inv) > 0 && upiConfigured()) {
+    L.push('Pay ₹' + dueOf(inv).toFixed(2) + ' by UPI: ' + upiLink(dueOf(inv), 'Bill ' + inv.invoiceNo, inv.invoiceNo));
+  }
   if (inv.notes) L.push('Notes: ' + inv.notes);
   L.push('');
   if (s.defaultNote) L.push('Remarks: ' + s.defaultNote);
@@ -6154,6 +6477,57 @@ function paymentLedgerHtml(inv) {
     '<div class="kv"><span class="k">' + fmtDate(pm.date) + ' · ' + esc(pm.mode) + (pm.note ? ' · ' + esc(pm.note) : '') + '</span>' +
     '<span class="v" style="color:var(--success)">' + money(pm.amount) + '</span></div>').join('');
 }
+/* ---- "Pay by UPI" sheet -------------------------------------------------
+   The customer owes money. This puts the amount and the owner's UPI ID into a
+   link their own app understands, and offers the three ways to get it to them:
+   open it on this phone, copy it, or send it on WhatsApp.
+   Nothing here moves money by itself — it only writes the link. */
+function openUpiPaySheet(inv) {
+  const due = dueOf(inv);
+  if (due <= 0) { toast('This bill is fully paid', 'ok'); return; }
+  if (!upiConfigured()) {
+    toast('Add your UPI ID in Business Settings first', 'bad');
+    location.hash = '#/settings';
+    return;
+  }
+  const link = upiLink(due, 'Bill ' + inv.invoiceNo, inv.invoiceNo);
+  const cust = custOf(inv);
+  const phone = waNumber(cust.phone);
+  const waText = '🙏 Dear ' + (cust.name || 'Sir/Madam') + ',\n\nBill *' + inv.invoiceNo + '* has ₹' + due.toFixed(2) +
+    ' pending.\n\n💳 Pay by UPI (tap the link on your phone):\n' + link +
+    '\n\nUPI ID: *' + esc(db.settings.upiId) + '*\n— ' + (db.settings.businessName || 'ARSATH AGENCIES');
+  const m = openModal(sheet('Pay by UPI', inv.invoiceNo + ' · ' + (cust.name || 'Walk-in') + ' · ₹' + due.toFixed(2),
+    '<div class="notice violet">' + svgIcon('rupee') + '<div><b>Amount due: ' + money(due) + '</b>' +
+      '<div class="sub">Send this link to the customer — it opens their GPay / PhonePe / Paytm with the amount and your UPI ID filled in.</div></div></div>' +
+    '<div class="field"><label>UPI ID</label><input class="control" readonly value="' + esc(db.settings.upiId) + '"></div>' +
+    '<div class="field"><label>Payment link</label><textarea class="control" rows="3" readonly style="font-size:12px">' + esc(link) + '</textarea></div>',
+    '<div class="modal-foot">' +
+      '<button class="btn btn-outline" data-act="close">Close</button>' +
+      '<button class="btn btn-outline" data-act="copy">' + svgIcon('copy') + ' Copy link</button>' +
+      (phone ? '<button class="btn btn-green" data-act="wa">' + svgIcon('whatsapp') + ' Send on WhatsApp</button>' : '') +
+      '<button class="btn btn-violet" data-act="open">' + svgIcon('rupee') + ' Open UPI app</button>' +
+    '</div>'));
+  m.addEventListener('click', (ev) => {
+    const act = ev.target.closest('[data-act]'); if (!act) return;
+    const a = act.dataset.act;
+    if (a === 'close') return closeModal();
+    if (a === 'copy') {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(link).then(() => toast('UPI link copied', 'ok'))
+          .catch(() => toast('Long-press the link and copy it', 'bad'));
+      } else toast('Long-press the link and copy it', 'bad');
+      return;
+    }
+    if (a === 'wa') { closeModal(); window.open(waLink(waText, cust.phone), '_blank'); return; }
+    if (a === 'open') {
+      /* on the owner's own phone this opens a UPI app with the amount filled in */
+      try { window.location.href = link; } catch (e) { toast('No UPI app on this phone — copy the link instead', 'bad'); }
+      closeModal();
+      return;
+    }
+  });
+}
+
 function openCollectModal(inv) {
   const due = dueOf(inv);
   const recd = r2(num(inv.amountReceived));
@@ -6319,6 +6693,20 @@ function renderTracker(el) {
       '<div class="stat ' + (tab === 'received' ? 'green' : tab === 'pending' ? 'amber' : 'red') + '"><span class="blob"></span><div class="k">Bill Value</div><div class="v sm">' + moneyShort(total) + '</div></div>' +
       '<div class="stat ' + (due > 0 ? 'red' : 'green') + '"><span class="blob"></span><div class="k">' + (tab === 'received' ? 'Collected' : 'Balance') + '</div><div class="v sm">' + moneyShort(tab === 'received' ? recd : due) + '</div></div>' +
     '</div>' +
+    (function () {
+      const ag = ageingBuckets();
+      if (!ag.bills) return '';
+      const max = Math.max(1, Math.max.apply(null, ag.buckets.map((b) => b.amount)));
+      return '<div class="card"><div class="card-head"><div class="card-title"><span class="dot gold">' + svgIcon('clock') + '</span>' +
+          '<div><h3>Money Owed by Age</h3><div class="sub">' + ag.bills + ' bill' + (ag.bills === 1 ? '' : 's') + ' · ' + money(ag.total) + ' still to collect</div></div></div></div>' +
+        ag.buckets.map((b) => '<div class="age-row"><span class="age-lbl">' + esc(b.label) + '</span>' +
+          '<div class="age-bar"><i class="' + (b.id === '90+' ? 'bad' : b.id === '61-90' ? 'warn' : '') + '" style="width:' +
+            (b.amount > 0 ? Math.max(3, Math.round(b.amount / max * 100)) : 0) + '%"></i></div>' +
+          '<b class="age-amt">' + money(b.amount) + '</b>' +
+          '<span class="age-cnt">' + b.bills + ' bill' + (b.bills === 1 ? '' : 's') + '</span></div>').join('') +
+        '<div class="hint" style="margin-top:8px">' + svgIcon('info') + ' A part-paid bill counts for the amount still due. ' +
+          'The 90+ column is the money most at risk — chase those first.</div></div>';
+    })() +
     (tab !== 'received' && due > 0
       ? '<div class="notice ' + (tab === 'pending' ? 'gold' : 'red') + '">' + svgIcon('alert') + '<div><b>' + money(due) + '</b> ' +
         (tab === 'pending' ? 'is pending across ' : 'is not yet received from ') + list.length + ' bill(s). Tap “Record Payment” to update.</div></div>' : '') +
@@ -6540,6 +6928,8 @@ function renderPnL(el) {
     '<div class="chips" style="margin-bottom:12px">' +
       [['parties','Party-wise'],['items','Item-wise'],['bills','Bill-wise'],['margins','Margins'],['expenses','Expenses']].map((x) =>
       '<button class="chip ' + (tab === x[0] ? 'active' : '') + '" data-tab="' + x[0] + '">' + x[1] + '</button>').join('') + '</div>' +
+    '<button class="btn btn-outline btn-block" data-go="#/trading" style="margin-bottom:12px">' + svgIcon('scale') +
+      ' Trading A/c — sales minus what you really paid</button>' +
 
     (tab === 'parties'
       ? (parties.length ? '<div class="list">' + parties.map((p) =>
@@ -6596,7 +6986,8 @@ function renderPnL(el) {
           '</table></div></div>' +
         '<div class="hint" style="margin-top:8px">' + svgIcon('info') + ' “Bought ₹” is your latest purchase rate (freight included). Tap a row for that item\'s stock and ledger. ' +
         'Open the <b>Margin Report</b> screen for the full purchase-vs-sales comparison.</div>' +
-        '<div class="btn-row" style="margin-top:10px"><button class="btn btn-outline" data-go="#/margins">' + svgIcon('scale') + ' Full margin report</button></div>'
+        '<div class="btn-row" style="margin-top:10px"><button class="btn btn-outline" data-go="#/margins">' + svgIcon('scale') + ' Full margin report</button>' +
+          '<button class="btn btn-outline" data-go="#/trading">' + svgIcon('scale') + ' Trading A/c</button></div>'
         : emptyState('scale', 'No products yet', 'Add products and record purchases to compare rates.', ''))
       : (r.expenseRows.length || r.totalExpenses > 0
         ? '<div class="card"><div class="card-head"><div class="card-title"><span class="dot orange">' + svgIcon('wallet') + '</span>' +
@@ -7419,6 +7810,7 @@ function renderPurchaseView(el, params) {
       '<button class="btn btn-outline" data-act="back">' + svgIcon('back') + ' Back</button>' +
       '<button class="btn btn-primary" data-act="edit">' + svgIcon('edit') + ' Edit</button>' +
       '<button class="btn btn-outline" data-act="savePdf">' + svgIcon('pdf') + ' PDF</button>' +
+      '<button class="btn btn-green" data-act="sharePdf">' + svgIcon('whatsapp') + ' Share</button>' +
       '<button class="btn btn-teal" data-act="again">' + svgIcon('copy') + ' Buy Again</button>' +
     '</div>' +
 
@@ -7506,6 +7898,7 @@ function renderPurchaseView(el, params) {
     const a = act.dataset.act;
     if (a === 'back') { if (history.length > 1) history.back(); else location.hash = '#/purchases'; return; }
     if (a === 'savePdf') return savePurchasePdf(pu);
+    if (a === 'sharePdf') return sharePurchasePdf(pu);
     if (a === 'edit') { puDraft = purchaseToDraft(pu); persistPuDraft(); location.hash = '#/purchase/' + pu.id; return; }
     if (a === 'again') {
       const d = newPuDraft();
@@ -8073,6 +8466,96 @@ function openExpenseModal(exp, onDone) {
 
 /* ---------------- margin report ---------------- */
 const marginState = { q:'', range:'month', sort:'profit' };
+/* =====================================================================
+   13g. TRADING ACCOUNT — what you paid and what you sold it for
+   ---------------------------------------------------------------------
+   Two different questions, two different screens, and this one is the
+   shopkeeper's: Sales − cost of goods sold. COGS is built the way a trading
+   account is always built (opening stock + purchases − closing stock), so a
+   bill that was priced before its purchase was entered is corrected here.
+   ===================================================================== */
+const tradingState = { range:'month' };
+function renderTrading(el) {
+  const r = rangeOf(tradingState.range);
+  const tr = tradingPL(r.from, r.to);
+  const loss = tr.netProfit < 0;
+  const line = (label, value, note, cls) =>
+    '<div class="tr-line' + (cls ? ' ' + cls : '') + '"><span>' + label +
+      (note ? '<small>' + esc(note) + '</small>' : '') + '</span><b>' + money(value) + '</b></div>';
+  const itemRows = tr.rows.filter((x) => x.sellQty > 0 || x.buyQty > 0);
+
+  el.innerHTML =
+    '<div class="chips">' + [['today','Today'],['week','7 days'],['month','This month'],['lastmonth','Last month'],['year','This year'],['all','All']]
+      .map((x) => '<button class="chip ' + (tradingState.range === x[0] ? 'active' : '') + '" data-act="trRange" data-v="' + x[0] + '">' + x[1] + '</button>').join('') + '</div>' +
+
+    '<div class="card" style="background:linear-gradient(135deg,' + (loss ? 'var(--tint-bad)' : 'var(--tint-teal)') + ',var(--surface))">' +
+      '<div class="card-head" style="margin-bottom:6px"><div class="card-title"><span class="dot ' + (loss ? 'red' : 'teal') + '">' + svgIcon(loss ? 'trendDown' : 'trend') + '</span>' +
+        '<div><h3>' + (loss ? 'TRADING LOSS' : 'TRADING PROFIT') + '</h3><div class="sub">' + esc(r.label) + ' · ' + tr.bills + ' bill' + (tr.bills === 1 ? '' : 's') + '</div></div></div></div>' +
+      '<div style="font-size:32px;font-weight:800;letter-spacing:-1px;color:' + (loss ? 'var(--danger)' : 'var(--teal-600)') + ';font-variant-numeric:tabular-nums">' + money(tr.netProfit) + '</div>' +
+      '<div style="font-size:12.5px;font-weight:700;color:var(--muted);margin-top:2px">net margin ' + tr.netMargin + '% on net sales of ' + money(tr.salesNet) + '</div>' +
+    '</div>' +
+
+    '<div class="card">' +
+      '<div class="card-head"><div class="card-title"><span class="dot navy">' + svgIcon('list') + '</span>' +
+        '<div><h3>Trading Account</h3><div class="sub">' + esc(r.label) + ' · GST excluded, freight included</div></div></div></div>' +
+      line('Sales (taxable)', tr.salesGross, tr.bills + ' bill(s)') +
+      (tr.discount > 0 ? line('Less: discount allowed', -tr.discount, 'reduces sales') : '') +
+      line('Net sales', tr.salesNet, '', 'tr-net') +
+      '<div class="tr-sep"></div>' +
+      line('Opening stock', tr.openingStock, 'at purchase cost on ' + fmtDate(r.from)) +
+      line('Add: purchases', tr.purchases, tr.purchaseBills + ' purchase(s)') +
+      line('Less: closing stock', -tr.closingStock, 'at purchase cost on ' + fmtDate(r.to)) +
+      line('Cost of goods sold', tr.cogs, 'opening + purchases − closing', 'tr-net') +
+      '<div class="tr-sep"></div>' +
+      line('GROSS PROFIT', tr.grossProfit, 'margin ' + tr.grossMargin + '% on net sales', 'tr-gross') +
+      (tr.billExpenses > 0 ? line('Less: expenses on bills', -tr.billExpenses, 'delivery, loading, hamali') : '') +
+      (tr.overheads > 0 ? line('Less: overhead expenses', -tr.overheads, 'rent, salary, diesel…') : '') +
+      line('NET ' + (loss ? 'LOSS' : 'PROFIT'), tr.netProfit, 'net margin ' + tr.netMargin + '%', 'tr-final') +
+      '<div class="hint" style="margin-top:9px">' + svgIcon('info') + ' ' + esc(tr.basisNote) +
+        ' The bill-wise <b>Profit &amp; Loss</b> screen shows gross profit of ' + money(tr.bookGross) + ' for the same period — it costs each bill at the cost written on that bill, this one at what you really paid.</div>' +
+    '</div>' +
+
+    '<div class="btn-row" style="margin-bottom:14px">' +
+      '<button class="btn btn-primary" data-act="trPdf">' + svgIcon('download') + ' Save PDF</button>' +
+      '<button class="btn btn-green" data-act="trShare">' + svgIcon('share') + ' Share PDF</button>' +
+      '<button class="btn btn-outline" data-act="trReport">' + svgIcon('grid') + ' Report Centre</button>' +
+    '</div>' +
+
+    '<div class="section-label">Bought vs Sold · item by item</div>' +
+    (itemRows.length
+      ? '<div class="list">' + itemRows.map((x) => {
+          const cls = x.loss ? 's-loss' : 's-profit';
+          return '<div class="row-card ' + cls + '"><span class="edge"></span>' +
+            '<div class="row-main"><div class="row-top"><div style="min-width:0"><div class="row-title">' + esc(x.name) + '</div>' +
+              '<div class="row-sub">bought ' + x.buyQty + ' @ ' + money(x.buyRate) + ' · sold ' + x.sellQty + ' @ ' + money(x.sellRate) + '</div></div>' +
+              '<div style="text-align:right"><div class="row-amt" style="color:' + (x.profit < 0 ? 'var(--danger)' : 'var(--teal-600)') + '">' + money(x.profit) + '</div>' +
+              '<div style="font-size:11px;font-weight:700;color:var(--muted);margin-top:2px">' + x.marginPct + '% margin</div></div></div>' +
+            '<div class="row-meta">' +
+              (x.loss ? '<span class="mini-tag red">SOLD BELOW COST</span>' : '<span class="mini-tag green">margin ' + money(x.unitMargin) + ' / ' + esc(x.unit) + '</span>') +
+              '<span class="mini-tag">stock ' + x.stock + '</span>' +
+              (x.soldBills ? '<span class="mini-tag">' + x.soldBills + ' bill' + (x.soldBills === 1 ? '' : 's') + '</span>' : '') +
+            '</div></div></div>';
+        }).join('') + '</div>'
+      : emptyState('scale', 'Nothing bought or sold in this period',
+          'Record a purchase and a sale — this page then shows what you paid against what you sold for.', '')) +
+    '<div style="height:20px"></div>';
+
+  onClick(el, (e) => {
+    const act = e.target.closest('[data-act]'); if (!act) return;
+    const a = act.dataset.act;
+    if (a === 'trRange') { tradingState.range = act.dataset.v; return renderTrading(el); }
+    const f = { from:r.from, to:r.to, label:r.label, preset:tradingState.range, q:'' };
+    if (a === 'trReport') { rcState.kind = 'trading'; rcState.preset = tradingState.range === 'today' ? 'today'
+      : tradingState.range === 'month' ? 'month' : tradingState.range === 'lastmonth' ? 'last' : tradingState.range === 'year' ? 'year' : 'all';
+      location.hash = '#/reports'; return; }
+    const rep = buildReport('trading', f);
+    rep.title = reportDocTitle(rep, f);
+    const name = reportFileBase(rep, f);
+    if (a === 'trPdf') return saveReportPdf(rep, f, name);
+    if (a === 'trShare') return shareReportPdf(rep, f, name);
+  });
+}
+
 function renderMargins(el) {
   const r = rangeOf(marginState.range);
   const rep0 = marginReport(r.from, r.to);
@@ -8300,6 +8783,7 @@ function renderMore(el) {
     { label:'Money', tiles:[
       { hash:'#/pnl', icon:'trend', tint:'teal', title:'Profit & Loss', sub:'Party · item · bill', badge: ms.profit ? moneyShort(ms.profit) : '' },
       { hash:'#/margins', icon:'scale', tint:'violet', title:'Margin Report', sub:'Purchase vs sales' },
+      { hash:'#/trading', icon:'scale', tint:'teal', title:'Trading A/c', sub:'Buys · sells · stock · profit', badge:'NEW' },
       { hash:'#/expenses', icon:'wallet', tint:'orange', title:'Expense Book', sub:'Overheads & bill expenses', badge: ms.expenses ? moneyShort(ms.expenses) : '' },
       { hash:'#/tracker', icon:'rupee', tint:'gold', title:'Payment Tracker', sub:'Received · pending', badge: dueBills }
     ]},
@@ -8392,8 +8876,11 @@ const REPORT_KINDS = [
   { id:'party',     label:'Party-wise P&L',     icon:'users',    group:'Sales',    desc:'Sales, profit and dues grouped by customer' },
   { id:'item',      label:'Item-wise P&L',      icon:'box',      group:'Sales',    desc:'Revenue, cost and profit grouped by item' },
   { id:'margins',   label:'Margin / Rate Check',icon:'chart',    group:'Sales',    desc:'Buy rate vs sell rate, realised margin' },
+  { id:'trading',   label:'Trading A/c (P&L)',  icon:'scale',    group:'Money',    desc:'Sales − cost of goods sold, from real purchase prices' },
+  { id:'tradingitems', label:'Bought vs Sold (item-wise)', icon:'box', group:'Money', desc:'What you paid and what you sold for, item by item' },
   { id:'gst',       label:'GST Break-up',       icon:'percent',  group:'Tax',      desc:'Taxable value and CGST / SGST / IGST by slab' },
   { id:'payments',  label:'Payment Tracker',    icon:'wallet',   group:'Money',    desc:'Received, balance and payment status' },
+  { id:'ageing',    label:'Receivables Ageing', icon:'clock',    group:'Money',    desc:'Who owes what, and how long it has been owed' },
   { id:'purchases', label:'Purchase Register',  icon:'cart',     group:'Money',    desc:'Every purchase bill, supplier and credit' },
   { id:'expenses',  label:'Expense Register',   icon:'coins',  group:'Money',    desc:'Overheads plus expenses charged to bills' },
   { id:'stock',     label:'Stock Valuation',    icon:'warehouse',group:'Stock',    desc:'Quantity, cost value, retail value, potential' },
@@ -8512,6 +8999,34 @@ function buildReport(kindId, f) {
     totals = ['TOTAL',S(mr.totals.soldQty),M(mr.totals.revenue),M(mr.totals.soldCost),M(mr.totals.soldProfit),
       P(mr.totals.soldMarginPct),'','',S(sum(mr.rows,(r)=>num(r.stock))),S(mr.totals.lowStock)];
     note = 'Owner-only. Margin is on units ALREADY sold, at the cost they were billed with.';
+  } else if (kindId === 'trading') {
+    const tr = tradingPL(from, to);
+    headers = ['Particulars','Amount Rs.','Note'];
+    rows = [
+      ['Sales (taxable)', M(tr.salesGross), S(tr.bills) + ' bill(s)'],
+      ['Less: discount allowed', M(tr.discount), 'reduces sales'],
+      ['Net sales', M(tr.salesNet), 'A'],
+      ['Opening stock', M(tr.openingStock), 'at purchase cost on ' + fmtDate(tr.from)],
+      ['Add: purchases', M(tr.purchases), S(tr.purchaseBills) + ' purchase(s), GST excluded'],
+      ['Less: closing stock', M(tr.closingStock), 'at purchase cost on ' + fmtDate(tr.to)],
+      ['Cost of goods sold', M(tr.cogs), 'B = opening + purchases − closing'],
+      ['GROSS PROFIT', M(tr.grossProfit), 'A − B · margin ' + P(tr.grossMargin)],
+      ['Less: expenses on bills', M(tr.billExpenses), 'delivery, loading, hamali'],
+      ['Less: overhead expenses', M(tr.overheads), 'rent, salary, diesel…'],
+      ['NET PROFIT', M(tr.netProfit), 'net margin ' + P(tr.netMargin)]
+    ];
+    totals = ['Net profit', M(tr.netProfit), 'as % of net sales: ' + P(tr.netMargin)];
+    note = 'Owner-only trading account. ' + tr.basisNote +
+      ' The bill-wise P&L shows gross profit of ' + M(tr.bookGross) + ' for the same period.';
+  } else if (kindId === 'tradingitems') {
+    const tr = tradingPL(from, to);
+    headers = ['Item','Bought Qty','Buy Rate Rs.','Bought Value Rs.','Sold Qty','Sold Rate Rs.','Sold Value Rs.','Margin / unit Rs.','Profit Rs.','Margin %','Stock Now'];
+    rows = tr.rows.map((r) => [S(r.name), S(r.buyQty), M(r.buyRate), M(r.buyValue), S(r.sellQty),
+      M(r.sellRate), M(r.sellValue), M(r.unitMargin), M(r.profit), P(r.marginPct), S(r.stock)]);
+    totals = ['TOTAL', '', '', reportSum(rows,3), '', '', reportSum(rows,6), '', reportSum(rows,7),
+      P(tr.grossMargin), ''];
+    note = 'Owner-only. Buy rate is the weighted-average purchase price (landed, GST excluded); ' +
+      'sell rate is the average realised selling price. Profit = sold value − sold qty × buy rate.';
   } else if (kindId === 'gst') {
     const map = {};
     inv.forEach((iv) => {
@@ -8540,6 +9055,25 @@ function buildReport(kindId, f) {
       M(iv.amountReceived),M(dueOf(iv)),S(STATUS[iv.status] ? STATUS[iv.status].short : iv.status),
       S(iv.paymentMode || 'Cash'),S(iv.paymentDate ? fmtDate(iv.paymentDate) : '-')]);
     totals = ['TOTAL','','',reportSum(rows,3),reportSum(rows,4),reportSum(rows,5),'','',''];
+  } else if (kindId === 'ageing') {
+    /* every unpaid rupee, oldest first — the chase list */
+    const rowsA = [];
+    db.invoices.forEach((iv) => {
+      const due = dueOf(iv);
+      if (due <= 0) return;
+      const days = Math.max(0, Math.floor((parseISO(todayISO()) - parseISO(iv.date || todayISO())) / 864e5));
+      const b = days <= 30 ? '0–30 days' : days <= 60 ? '31–60 days' : days <= 90 ? '61–90 days' : '90+ days';
+      rowsA.push({ iv: iv, due: due, days: days, bucket: b });
+    });
+    rowsA.sort((a, b2) => b2.days - a.days);
+    headers = ['Party','Invoice No','Date','Days Old','Bucket','Bill Rs.','Received Rs.','Due Rs.'];
+    rows = rowsA.map((x) => [S(custOf(x.iv).name), S(x.iv.invoiceNo), fmtDate(x.iv.date), S(x.days),
+      S(x.bucket), M(totalsOf(x.iv).grand), M(x.iv.amountReceived), M(x.due)]);
+    totals = ['TOTAL','','','','',reportSum(rows,5),reportSum(rows,6),reportSum(rows,7)];
+    const ag = ageingBuckets();
+    note = 'Owner-only. ' + ag.bills + ' unpaid bill(s) totalling ' + M(ag.total) + '. ' +
+      'Buckets: ' + ag.buckets.map((b2) => b2.label + ' ' + M(b2.amount)).join(' · ') +
+      '. Part-paid bills count for what is still due.';
   } else if (kindId === 'purchases') {
     const list = purchasesBetween(from, to).slice().sort((a,b)=>String(b.date).localeCompare(String(a.date)));
     headers = ['Purchase No','Date','Supplier','Items','Qty','Sub Total Rs.','GST Rs.','Grand Rs.','Paid Rs.','Due Rs.'];
@@ -8974,6 +9508,26 @@ function waNumber(raw) {
   if (n.length === 10) n = cc + n;
   return n;
 }
+/* ---- UPI "pay now" link -------------------------------------------------
+   A UPI link is a plain string the payer's app understands:
+     upi://pay?pa=<id>&pn=<name>&am=<amount>&cu=INR&tn=<note>
+   Nothing here talks to a bank or a gateway. The owner's own UPI ID (set in
+   Business Settings) is written into the link and the customer's app fills in
+   the rest. It is written to three places: the WhatsApp reminder, the invoice
+   text, and a copy button on the invoice screen. */
+function upiConfigured() { return !!(db && db.settings && String(db.settings.upiId || '').trim()); }
+function upiLink(amount, note, ref) {
+  const id = String((db.settings.upiId || '')).trim();
+  if (!id) return '';
+  const amt = r2(num(amount));
+  const parts = ['pa=' + encodeURIComponent(id),
+    'pn=' + encodeURIComponent(String(db.settings.upiName || db.settings.businessName || 'ARSATH AGENCIES').trim())];
+  if (amt > 0) parts.push('am=' + amt.toFixed(2));
+  parts.push('cu=INR');
+  const tn = String(note || ('Bill ' + (ref || '') + ' — ' + (db.settings.businessName || ''))).replace(/[\r\n]+/g, ' ').trim();
+  if (tn) parts.push('tn=' + encodeURIComponent(tn.slice(0, 50)));
+  return 'upi://pay?' + parts.join('&');
+}
 function waLink(text, phone) {
   const n = waNumber(phone);
   return 'https://wa.me/' + (n || '') + '?text=' + encodeURIComponent(text || '');
@@ -9215,6 +9769,9 @@ function openWhatsAppSheet(customers, tplId, inv) {
   let msg;
   if (tplId === 'dueReminder' && inv) {
     msg = fillVars(TEMPLATES.find((t) => t.id === 'reminder').text, { name: c.name, due: dueOf(inv) });
+    if (dueOf(inv) > 0 && upiConfigured()) {
+      msg += '\n\n💳 Pay ₹' + dueOf(inv).toFixed(2) + ' now by UPI:\n' + upiLink(dueOf(inv), 'Bill ' + inv.invoiceNo, inv.invoiceNo);
+    }
   } else if (inv) {
     msg = invoiceText(inv);
   } else {
@@ -10016,12 +10573,48 @@ function renderData(el) {
       '<div><h3>Install on your phone</h3><div class="sub">Works offline after the first load</div></div></div></div>' +
       '<p style="font-size:13px;color:var(--muted);line-height:1.65">Android Chrome: ⋮ → <b>Install app</b> / <b>Add to Home screen</b>.<br>iPhone Safari: Share → <b>Add to Home Screen</b>.<br>Desktop: the install icon in the address bar.</p>' +
       '<button class="btn btn-violet btn-block" id="installBtn" style="margin-top:11px" hidden>' + svgIcon('download') + ' Install App</button>' +
-      '<div class="hint" id="swState">Checking offline status…</div></div>';
+      '<div class="hint" id="swState">Checking offline status…</div></div>' +
+
+    /* ---- update --------------------------------------------------------- */
+    '<div class="card" id="updateCard"><div class="card-head"><div class="card-title"><span class="dot teal">' + svgIcon('refresh') + '</span>' +
+      '<div><h3>Update the app</h3><div class="sub">Get the newest version · your data is never touched</div></div></div></div>' +
+      '<div class="kv compact" style="margin-bottom:10px">' +
+        '<div><span>Build on this phone</span><b>' + esc(APP_VERSION) + '</b></div>' +
+        '<div><span>Last checked</span><b>' + (updateCheck.at ? esc(fmtDate(updateCheck.at.slice(0, 10))) : 'never') + '</b></div>' +
+        (updateCheck.found ? '<div><span>Newest published</span><b>' + esc(updateCheck.found) + '</b></div>' : '') +
+      '</div>' +
+      (updateCheck.state === 'available'
+        ? '<div class="notice teal">' + svgIcon('check') + '<div><b>A newer version is ready — build ' + esc(updateCheck.found) + '.</b> ' +
+            'Tap update and the app refreshes itself. Bills, stock and settings stay exactly as they are.</div></div>' +
+          '<button class="btn btn-teal btn-block" data-act="applyUpdate" style="margin-top:9px">' + svgIcon('refresh') + ' Update now</button>'
+        : '') +
+      '<button class="btn btn-outline btn-block" data-act="checkUpdate" style="margin-top:9px">' + svgIcon('refresh') + ' Check for update</button>' +
+      '<div class="hint" id="updateState" style="margin-top:8px">' + esc(updateStatusText(updateCheck)) + '</div>' +
+      '<div class="hint" style="margin-top:6px">If the app still shows an old screen after an update, close it completely (swipe it away) and open it again — that clears the phone\'s saved copy.</div></div>';
 
   onClick(el, async (e) => {
     const act = e.target.closest('[data-act]'); if (!act) return;
     const a = act.dataset.act;
     if (a === 'dismissBackupMsg') { lastBackupMessage = null; handleRoute(); return; }
+    if (a === 'checkUpdate') {
+      const box = $('#updateState', el);
+      if (box) box.textContent = updateStatusText({ state:'checking' });
+      const info = await checkForUpdate();
+      toast(info.state === 'available' ? 'New version ' + info.found + ' is ready' :
+            info.state === 'current' ? 'You are on the newest version' :
+            info.state === 'offline' ? 'Could not check — no internet' : 'Could not read the version',
+            info.state === 'available' ? 'ok' : info.state === 'offline' ? 'bad' : 'info');
+      handleRoute();
+      return;
+    }
+    if (a === 'applyUpdate') {
+      if (await confirmBox('Update the app?',
+        'The app will refresh to the newest version.\n\nYour bills, stock, parties and settings are NOT touched — ' +
+        'an update only replaces the app itself.\n\nIt takes a few seconds.', 'Update now')) {
+        applyAppUpdate();
+      }
+      return;
+    }
     if (a === 'goStock') { location.hash = '#/stock'; handleRoute(); return; }
     if (a === 'fixStock') {
       const list = legacyStockCandidates();
@@ -11019,6 +11612,109 @@ function themeGridHtml(current) {
     '</button>').join('') + '</div>';
 }
 
+/* =====================================================================
+   17b. CHECK FOR UPDATES — the Update button
+   ---------------------------------------------------------------------
+   The app is a website. When a new version is published, the phone keeps
+   showing the OLD one until the browser decides to refresh it — which is
+   why "I uploaded it but the phone still shows the old screen" happens.
+
+   This button makes it explicit and gives it a real job:
+     1. fetch app.js fresh from the network (no cache),
+     2. read the VERSION out of it and compare with the running one,
+     3. say exactly what is true — up to date, or a newer build is there,
+     4. if newer: refresh the service worker, drop the old caches, reload.
+
+   Nothing here touches the owner's data. Bills live in localStorage, not in
+   the caches this clears, and the reload runs only after the button is
+   tapped.
+   ===================================================================== */
+const UPDATE_STATE_KEY = 'arsath_last_update_check';
+let updateCheck = { at:'', found:'', state:'idle' };
+
+/* One shape for the update state, with the same field names everywhere
+   (`found` is the newest published build, `running` this one). */
+function updateAppInfo() {
+  return { running: APP_VERSION, checked: updateCheck.at, found: updateCheck.found, state: updateCheck.state };
+}
+/* Read the version out of a fetched app.js. Plain text, no eval. */
+function appVersionFromText(txt) {
+  const m = String(txt || '').match(/APP_VERSION\s*=\s*['"]([^'"]+)['"]/);
+  return m ? m[1] : '';
+}
+/* Compare two dotted versions: -1 / 0 / 1 */
+function versionCompare(a, b) {
+  const pa = String(a || '').split('.').map((n) => parseInt(n, 10) || 0);
+  const pb = String(b || '').split('.').map((n) => parseInt(n, 10) || 0);
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+    const x = pa[i] || 0, y = pb[i] || 0;
+    if (x !== y) return x < y ? -1 : 1;
+  }
+  return 0;
+}
+/* Ask the server for the newest app.js. Never throws; returns a result. */
+async function checkForUpdate() {
+  const now = new Date().toISOString();
+  try { localStorage.setItem(UPDATE_STATE_KEY, now); } catch (e) {}
+  updateCheck = { at: now, found:'', state:'checking' };
+  try {
+    if (typeof fetch !== 'function') { updateCheck.state = 'offline'; return updateAppInfo(); }
+    const res = await fetch('app.js?ts=' + Date.now(), { cache: 'no-store' });
+    if (!res || !res.ok) { updateCheck.state = 'offline'; return updateAppInfo(); }
+    const txt = await res.text();
+    const v = appVersionFromText(txt);
+    if (!v) { updateCheck.found = ''; updateCheck.state = 'unknown'; return updateAppInfo(); }
+    updateCheck.found = v;
+    updateCheck.state = versionCompare(v, APP_VERSION) > 0 ? 'available' : 'current';
+  } catch (e) {
+    updateCheck.state = 'offline';
+  }
+  return updateAppInfo();
+}
+/* Apply the update: drop the old shells, then reload. Data is never touched. */
+async function applyAppUpdate() {
+  try {
+    if (typeof navigator !== 'undefined' && navigator.serviceWorker && navigator.serviceWorker.controller) {
+      try { navigator.serviceWorker.controller.postMessage({ type:'ARSATH_SKIP_WAITING' }); } catch (e) {}
+    }
+    if (typeof caches !== 'undefined' && caches.keys) {
+      /* only the app's own shell caches — never localStorage, where the bills are */
+      const keys = await caches.keys();
+      await Promise.all(keys.filter((k) => String(k).indexOf('arsath-') === 0).map((k) => caches.delete(k)));
+    }
+  } catch (e) {}
+  try { location.reload(); } catch (e) {}
+}
+/* Look for a newer build once a day, quietly. A failed check is silent: the
+   app is offline-first and a check must never interrupt the work. */
+async function autoUpdateCheck() {
+  try {
+    const last = localStorage.getItem(UPDATE_STATE_KEY) || '';
+    if (last && (Date.now() - Date.parse(last)) < 24 * 60 * 60 * 1000) return updateAppInfo();
+  } catch (e) {}
+  const info = await checkForUpdate();
+  if (info && info.state === 'available') {
+    try { if (route && route.name === 'home') handleRoute(); } catch (e) {}
+  }
+  return info;
+}
+/* The little line shown on the Update card / settings. */
+function updateStatusText(info) {
+  const i = info || updateCheck;
+  if (i.state === 'checking') return 'Checking for a newer version…';
+  if (i.state === 'offline') {
+    return 'Could not reach the internet just now. You are on build ' + APP_VERSION +
+      ' — the app keeps working offline, and the check can be tried again when you have signal.';
+  }
+  if (i.state === 'available') {
+    return 'Build ' + i.found + ' is ready to install. You are on ' + APP_VERSION + '. ' +
+      'Your bills are not touched by an update.';
+  }
+  if (i.state === 'unknown') return 'Could not read the new version number. You are on build ' + APP_VERSION + '.';
+  if (i.state === 'current') return 'You are on the newest build (' + APP_VERSION + ').';
+  return 'You are on build ' + APP_VERSION + '. Tap "Check for update" to look for a newer one.';
+}
+
 function registerSW() {
   const set = (txt) => { const n = $('#swState'); if (n) n.textContent = txt; };
   if (!('serviceWorker' in navigator)) { set('This browser does not support offline caching. All your data is still saved on this device.'); return; }
@@ -11096,6 +11792,7 @@ function boot() {
     const app = $('#app');
     if (app) app.hidden = false;
     registerSW();
+    autoUpdateCheck();
   }, 1750);
   window.addEventListener('storage', (e) => { if (e.key === STORAGE_KEY) { db = loadDB(); buildNav(); handleRoute(); } });
 }
@@ -11103,8 +11800,10 @@ function boot() {
 if (typeof window !== 'undefined') {
   window.ARSATH = {
     calcLine, calcTotals, deriveStatus, priceFor, resolveRate, priceOptions, dueOf, profitOf, marginOf,
-    pAndL, partyPnL, productPnL, amountInWords, numberToWordsIN, nextInvoiceNumber, money,
-    fillVars, waNumber, waLink, parseHash, moneyShort, todayISO, shiftISO, monthRange,
+    pAndL, partyPnL, productPnL, tradingPL, avgCostOf, avgCostAsOf, stockAtISO, purchaseLineCost,
+    ageingBuckets,
+    amountInWords, numberToWordsIN, nextInvoiceNumber, money,
+    fillVars, waNumber, waLink, upiLink, upiConfigured, parseHash, moneyShort, todayISO, shiftISO, monthRange,
     migrate, STATUS, DEFAULT_PRICE_LISTS,
     /* v3 — purchases, stock, expenses, margins */
     DB_VERSION, calcPurchaseTotals, effectiveCost, costSource, stockQty, moveStock, stockMovesOf,
@@ -11138,6 +11837,7 @@ if (typeof window !== 'undefined') {
     recentPartyPrices, repeatBillDraft, switchLineUnit, blankItem, invoiceToDraft,
     buildInvoiceFromDraft, packUnitPrice, packUnitCost, setDraftFromBill, getDraft, commitBill,
     buildInvoicePdf, setDraft, newDraft, buildPurchasePdf, savePurchasePdf, purchaseDocTitle,
+    purchaseText, sharePurchasePdf, purchaseFileBase,
     readBillPdfText, backupFromPdfBills, pdfImportStateHtml, isoFromPrinted, parseBillLines,
     applyPdfBills, readPdfFiles, pdfState: () => pdfImportState, renderData,
     purchasesFromPdfBills, setPdfImportState: (v) => { pdfImportState = v; },
@@ -11150,6 +11850,8 @@ if (typeof window !== 'undefined') {
     backupCounts, backupCountsText, backupFileName, backupPayload, parseBackupText,
     readBackupFile, restoreBackupData, restoreFromText, undoLastRestore, shareBackup,
     lastRestoreOf: () => lastRestore,
+    checkForUpdate, applyAppUpdate, autoUpdateCheck, updateStatusText, versionCompare,
+    appVersionFromText, updateAppInfo, get updateState() { return updateCheck; },
     backupTextForScreen, setBackupMessage,
     get lastRestore() { return lastRestore; },
     get lastBackupMessage() { return lastBackupMessage; },

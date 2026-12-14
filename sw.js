@@ -11,8 +11,8 @@
        fully offline, because the fallback is the last good copy.
      * icons are CACHE-FIRST (they never change, and it keeps the splash instant)
      * a failed precache of one asset no longer aborts the whole install       */
-const CACHE = 'arsath-v13';   /* bump on every release: old caches are deleted on activate */
-const PREVIOUS_CACHE = 'arsath-v12';   /* kept as a fallback until the new one is proven */
+const CACHE = 'arsath-v14';   /* bump on every release: old caches are deleted on activate */
+const PREVIOUS_CACHE = 'arsath-v13';   /* kept as a fallback until the new one is proven */
 const BASE = new URL('./', self.location.href).href;   // e.g. https://user.github.io/arsath-agencies/
 
 /* the versioned shell — must always be fetched fresh when a network exists */
@@ -120,4 +120,14 @@ self.addEventListener('message', (event) => {
   if (d.type === 'ARSATH_SKIP_WAITING') self.skipWaiting();
   if (d.type === 'ARSATH_PING') { try { event.source.postMessage({ type: 'ARSATH_PONG', cache: CACHE }); } catch (e) {} }
   if (d.type === 'ARSATH_UPDATE_APPLIED') notifyUpdate();
+});
+
+/* The Update button's counterpart: when the page asks if there is anything
+   newer, answer with this worker's cache name and the shell files it holds.
+   Comparing cache names tells the page whether a new release has landed even
+   when the browser is serving the old one from memory. */
+self.addEventListener('message', (event) => {
+  const d = event.data || {};
+  if (!d || d.type !== 'ARSATH_VERSION') return;
+  try { event.source.postMessage({ type: 'ARSATH_VERSION', cache: CACHE, shell: SHELL }); } catch (e) {}
 });
