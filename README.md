@@ -3,9 +3,12 @@
 Offline-first billing PWA for **Arsath Agencies** — one `index.html`, one `app.js`,
 one `app.css`, installable on Android / iPhone, works with no network.
 
-**Version 5.8** — profit is now worked out from **what you actually paid**
-against **what you sold it for**, a purchase bill can be **shared** as a PDF,
-there is an **Update** button, and two new ways to get paid and stay paid.
+**Version 5.9** — fixes the **shared purchase PDF coming out blank** (every
+line was drawn off the page; the bytes and the read-back were perfect, the
+sheet was not), and carries everything 5.8 brought: profit worked out from
+**what you actually paid** against **what you sold it for**, a purchase bill
+**shared** as a PDF, an **Update** button, and two new ways to get paid and
+stay paid.
 
 *Trading A/c.* The app has always shown a Profit & Loss built from the cost
 written on each bill. The **Trading A/c** (More → Trading A/c) answers the
@@ -123,7 +126,7 @@ the weekly routine. See `BACKUP-GUIDE.md`.
 ## Before a release
 
 ```bash
-node tests/run-tests.js        # 379 checks
+node tests/run-tests.js        # 382 checks
 node tests/smoke-screens.js    # every screen renders
 node tools/roundtrip-check.js  # a bill survives Backup → Restore untouched
 node tools/pdf-to-backup.js --selftest   # a printed bill reads back
@@ -139,5 +142,5 @@ Both must pass; see `tests/README.md`. Proof of a real invoice with pack lines:
 | `app.js` | the whole app (data, stock, billing, reports, PDF, backup) |
 | `app.css` | all styling, light + dark themes |
 | `index.html` | the shell — icons, theme colour, script tags |
-| `sw.js` | service worker: offline cache (`arsath-v14`) |
+| `sw.js` | service worker: offline cache (`arsath-v15`) |
 | `manifest.webmanifest`, `icons/` | installable app artwork |

@@ -1031,6 +1031,23 @@ section('24. A purchase bill is shareable as a PDF, and as text');
   ok(/Purchase PUR-0009/.test(pdf.name), 'named after the purchase', pdf.name);
   ok(/Purchase PUR-0009 - Chips Depot/.test(A.purchaseFileBase(pu)), 'and the file base is stable');
 
+  /* Every text op must land ON the A4 page. The first version of this writer
+     used page-absolute coordinates inside the translate/scale block, so all 54
+     text ops flew above y=1300 on an 841pt page: the bytes were fine, the
+     reader read it fine, and the sheet still came out visually blank. */
+  const pc = Buffer.from(pdf.bytes).toString('latin1').match(/stream\n([\s\S]*?)\nendstream/)[1];
+  const pcm = pc.match(/q ([\d.]+) 0 0 ([\d.]+) ([\d.-]+) ([\d.-]+) cm/);
+  ok(!!pcm, 'the purchase page wraps its content in one transform block');
+  const pk = parseFloat(pcm[1]), ptx = parseFloat(pcm[3]), pty = parseFloat(pcm[4]);
+  const ptexts = [...pc.matchAll(/Tf (-?[\d.]+) (-?[\d.]+) Td/g)];
+  ok(ptexts.length > 20, 'the sheet carries its text', ptexts.length + ' text ops');
+  const poff = ptexts.filter((m) => {
+    const fx = ptx + pk * parseFloat(m[1]), fy = pty + pk * parseFloat(m[2]);
+    return fx < 0 || fx > 595.28 || fy < 0 || fy > 841.89;
+  });
+  eq(poff.length, 0, 'and every line of it lands inside the A4 page',
+     poff.length ? 'first stray at y=' + (pty + pk * parseFloat(poff[0][2])).toFixed(1) : 'all ' + ptexts.length + ' on page');
+
   /* the plain-text fallback carries the same facts, and no internal figure */
   const txt = A.purchaseText(pu);
   ok(/PUR-0009/.test(txt), 'the text names the purchase');
