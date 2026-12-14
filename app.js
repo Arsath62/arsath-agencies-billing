@@ -84,7 +84,7 @@ function initials(name) {
 }
 
 /* Software credit — shown on every customer bill and inside the app */
-const APP_VERSION = '5.8';   /* + trading A/c, UPI link, ageing, purchase share, update button */   // visible in the app so an old hosted copy is obvious
+const APP_VERSION = '5.9';   /* fix: shared purchase PDF rendered blank (coords off-page) */   // visible in the app so an old hosted copy is obvious
 const APP_CREDIT = { by: 'Mr. Arsathkhan', line: 'Billing software designed by Mr. Arsathkhan', mono: 'AK' };
 const OLD_DEFAULT_NOTE = 'Goods once sold will not be taken back. Interest @18% p.a. will be charged on overdue bills.';
 const NEW_DEFAULT_NOTE = 'Kindly verify the quantity and condition of goods at the time of delivery. Payment is requested on or before the due date. Please quote the invoice number in all correspondence.';
@@ -6220,13 +6220,18 @@ function buildPurchasePdf(pu) {
   if (pu.notes) { T(0, y, 'Notes: ' + pdfAscii(pu.notes), 8, false); y += 12; }
   T(0, y + 6, 'Computer-generated purchase record', 7.6, false, 'l', [0.42,0.45,0.5]);
 
-  /* scale the finished page to fit A4, exactly as the invoice does */
+  /* scale the finished page to fit A4, exactly as the invoice does.
+     Content is laid out top-down, so Y() must convert to bottom-up
+     coordinates LOCAL to the block ((totalH - top)); page-absolute values here
+     get translated a second time by ty0 and fly off the top of the page —
+     every text op landed above y=1300 on a 794pt page and the PDF came out
+     visually blank while its bytes were perfectly fine. */
   const totalH = y + 24;
   const k = Math.min(1, (PDF_A4_H - 2 * PDF_MARGIN) / totalH);
-  const tx0 = PDF_MARGIN, ty0 = PDF_A4_H - PDF_MARGIN;
+  const tx0 = PDF_MARGIN, ty0 = PDF_A4_H - PDF_MARGIN - k * totalH;
   const stream = [];
   stream.push('q ' + k.toFixed(5) + ' 0 0 ' + k.toFixed(5) + ' ' + tx0.toFixed(3) + ' ' + ty0.toFixed(3) + ' cm');
-  const Y = (top) => (PDF_A4_H - top).toFixed(2);
+  const Y = (top) => (totalH - top).toFixed(2);
   ops.forEach((o) => {
     if (o.k === 't') {
       const w = o.w || 0;
