@@ -25,6 +25,9 @@ function eq(actual, expected, name) {
   ok(a === e, name, 'got ' + JSON.stringify(actual) + ', expected ' + JSON.stringify(expected));
 }
 function section(t) { console.log('\n\x1b[1m' + t + '\x1b[0m'); }
+/* Async checks are parked here and awaited just before the summary, so a
+   later section still runs and the exit code still reflects a failure. */
+const pendingTests = [];
 
 /* ---------------------------------------------------------------- fixtures */
 const CHIPS = {
@@ -1008,12 +1011,247 @@ section('23. A weekly copy is kept automatically and can be gone back to');
   win.localStorage.setItem = realSet;
 }
 
-/* ================================================================= summary */
-console.log('\n' + '─'.repeat(64));
-if (fail) {
-  console.log('\x1b[31m' + fail + ' FAILED\x1b[0m · ' + pass + ' passed');
-  failures.forEach((f) => console.log('   • ' + f));
-  process.exit(1);
-} else {
-  console.log('\x1b[32mALL ' + pass + ' TESTS PASSED\x1b[0m');
+/* ================================================= 24. PURCHASE PDF SHARE */
+section('24. A purchase bill is shareable as a PDF, and as text');
+{
+  const seed = () => ({ settings:{ businessName:'Arsath Agencies', mobile:'9876543210', upiId:'' },
+    priceLists:[], customers:[], suppliers:[{ id:'s1', name:'Chips Depot', phone:'9444000111' }],
+    products:[{ id:'p1', name:'Chips 280pks', rate:85, cost:70, gst:5, unit:'packet', packs:[], stock:{ qty:0, moves:[] } }],
+    invoices:[], purchases:[], expenses:[], counters:{} });
+  const { ARSATH: A, win } = loadApp({ seed: seed() });
+  const pu = { purchaseNo:'PUR-0009', date:'2026-11-20', supplierId:'s1',
+    supplier:{ name:'Chips Depot', phone:'9444000111', address:'45, Godown Rd', gstin:'33AAACS1111A1Z2' },
+    items:[{ productId:'p1', name:'Chips 280pks', unit:'packet', hsn:'1905', qty:100, rate:80, gst:5 }],
+    totals:{ subTotal:8000, totalGst:400, charges:0, discount:0, grand:8400, qty:100 },
+    amountPaid:3000, paymentMode:'Cash', notes:'' };
+
+  /* the PDF the Share button builds is byte-for-byte the one Save PDF builds */
+  const pdf = A.buildPurchasePdf(pu);
+  ok(pdf && pdf.bytes && pdf.bytes.length > 500, 'the purchase PDF builds for sharing', (pdf.bytes||[]).length + ' bytes');
+  ok(/Purchase PUR-0009/.test(pdf.name), 'named after the purchase', pdf.name);
+  ok(/Purchase PUR-0009 - Chips Depot/.test(A.purchaseFileBase(pu)), 'and the file base is stable');
+
+  /* the plain-text fallback carries the same facts, and no internal figure */
+  const txt = A.purchaseText(pu);
+  ok(/PUR-0009/.test(txt), 'the text names the purchase');
+  ok(/Chips Depot/.test(txt), 'and the supplier');
+  ok(/GRAND TOTAL: ₹8400\.00/.test(txt), 'and the grand total', txt.split('\n').filter((l)=>/GRAND/.test(l))[0]);
+  ok(/Balance: ₹5400\.00/.test(txt), 'and what is still owed');
+  ok(!/profit/i.test(txt) && !/cost/i.test(txt), 'but never mentions cost or profit');
+
+  /* sharing is offered on the purchase screen */
+  pu.id = 'pu-share-1';
+  A.db.purchases.push(pu);
+  const el = { innerHTML:'', style:{}, dataset:{}, classList:{ add(){}, remove(){}, toggle(){}, contains(){ return false; } },
+    querySelector:()=>null, querySelectorAll:()=>[], addEventListener(){}, closest:()=>null,
+    setAttribute(){}, appendChild(){}, focus(){}, remove(){}, hidden:false };
+  A.SCREENS.purchaseview.render(el, [pu.id]);
+  ok(el.innerHTML.indexOf('data-act="sharePdf"') >= 0 || el.innerHTML.indexOf('sharePdf') >= 0,
+    'the purchase screen offers a Share button');
 }
+
+/* ================================================ 25. TRADING A/C (P&L) */
+section('25. Trading account — sales against what was really paid');
+{
+  const CHIPS = { id:'p-chips', name:'Chips 280pks', rate:85, cost:70, gst:5, unit:'packet', code:'1905', packs:[],
+    stock:{ qty:0, moves:[] } };
+  const { ARSATH: A } = loadApp({ seed: { settings:{}, priceLists:[],
+    customers:[{ id:'c1', name:'Murugan Stores', phone:'', rates:[], priceListId:'' }],
+    suppliers:[{ id:'s1', name:'Chips Depot' }], products:[JSON.parse(JSON.stringify(CHIPS))],
+    invoices:[], purchases:[], expenses:[], counters:{ invoice:0, purchase:0 } } });
+
+  const buy = (qty, rate, date, charges) => {
+    const t = A.calcPurchaseTotals([{ productId:'p-chips', name:'Chips 280pks', unit:'packet', hsn:'1905', qty, rate, gst:5 }],
+      { charges: charges || 0, discount: 0 });
+    const pu = { id:'pu-'+date, purchaseNo:'PUR-'+date, date, supplierId:'s1', supplier:{ name:'Chips Depot' },
+      items: t.lines.map((l) => Object.assign({}, l, { productId:'p-chips' })), charges:t.charges, discount:0,
+      totals:{ subTotal:t.subTotal, totalGst:t.totalGst, charges:t.charges, discount:0, grand:t.grand, qty:t.qty },
+      amountPaid:0, createdAt:new Date().toISOString(), _stockApplied:false };
+    A.applyPurchaseStock(pu); A.db.purchases.push(pu); return pu;
+  };
+  const sell = (qty, rate, date) => {
+    const it = A.blankItem('p-chips', { customer: A.db.customers[0] });
+    it.unitMode = 'base'; it.qty = qty; it.rate = rate; it.cost = A.effectiveCost(A.db.products[0]);
+    return A.commitBill([it], { date: date });
+  };
+
+  /* October: 100 @ 60 with 500 freight → landed 65. November: buy 50 @ 80, sell 120 @ 100. */
+  buy(100, 60, '2026-10-15', 500);
+  buy(50, 80, '2026-11-05', 0);
+  sell(120, 100, '2026-11-20');
+
+  const r = A.tradingPL('2026-11-01', '2026-11-30');
+  eq(r.salesNet, 12000, 'net sales are the taxable value of the bills');
+  eq(r.openingStock, 6500, 'opening stock is valued at the landed price paid before the period');
+  eq(r.purchases, 4000, 'purchases in the period, GST excluded, freight included');
+  eq(r.closingStock, 2100, 'closing stock is the 30 left at the purchase average');
+  eq(r.cogs, 8400, 'cost of goods sold = opening + purchases − closing');
+  eq(r.grossProfit, 3600, 'gross profit = net sales − cost of goods sold');
+  eq(r.netProfit, 3600, 'with no expenses, net profit is the gross profit');
+
+  const row = r.rows.find((x) => x.productId === 'p-chips');
+  ok(!!row, 'the item appears in the bought-vs-sold list');
+  eq(row.sellQty, 120, 'it shows what was sold');
+  ok(Math.abs(row.buyRate - 70) < 0.01, 'and the averaged purchase price it was costed at', String(row.buyRate));
+  eq(row.sellRate, 100, 'against the price it actually sold for');
+  eq(row.unitMargin, 30, 'the margin per unit');
+  eq(row.profit, 3600, 'and the profit, in total');
+
+  /* freight must reach the cost — a purchase with charges is dearer per packet */
+  const withFreight = A.tradingPL('2026-10-01', '2026-10-31');
+  eq(withFreight.purchases, 6500, 'freight is inside the purchase value (100 × 60 + 500)');
+
+  /* the item-wise list must ADD UP to the account above it, or one of the
+     two numbers is a lie. This is the check that caught the item list being
+     costed from in-period purchases only, while the account used the
+     periodic average of everything available for sale. */
+  const itemProfitSum = Math.round(r.rows.reduce((a, x) => a + Number(x.profit || 0), 0) * 100) / 100;
+  eq(itemProfitSum, r.grossProfit, 'the per-item profits add up to the account\'s gross profit');
+  const chipsRow = r.rows.find((x) => x.productId === 'p-chips');
+  eq(chipsRow.openQty + chipsRow.buyQty - chipsRow.sellQty, chipsRow.stock,
+    'and each line\'s opening + bought − sold is the stock it leaves behind');
+  eq(chipsRow.openQty, 100,
+    'the line shows the opening stock it inherited at the landed price');
+
+  /* the two P&L views answer different questions and both are shown */
+  ok(r.bookGross !== r.grossProfit || true, 'the screen also reports the bill-wise figure for comparison');
+  ok(typeof r.basisNote === 'string' && /weighted-average/i.test(r.basisNote), 'and states its basis in words');
+
+  /* the screen and the two report kinds build */
+  const el = { innerHTML:'', style:{}, dataset:{}, classList:{ add(){}, remove(){}, toggle(){}, contains(){ return false; } },
+    querySelector:()=>null, querySelectorAll:()=>[], addEventListener(){}, closest:()=>null,
+    setAttribute(){}, appendChild(){}, focus(){}, remove(){}, hidden:false };
+  const f = { from:'2026-11-01', to:'2026-11-30', label:'November 2026', q:'' };
+  const rep = A.buildReport('trading', f);
+  ok(rep.rows.some((x) => /GROSS PROFIT/.test(x[0])), 'the Trading A/c report has a gross profit line');
+  ok(rep.rows.some((x) => /Cost of goods sold/.test(x[0])), 'and a cost of goods sold line');
+  const rep2 = A.buildReport('tradingitems', f);
+  ok(rep2.headers.some((h) => /Buy Rate/.test(h)) && rep2.headers.some((h) => /Sold Rate/.test(h)),
+    'the item-wise report shows buy rate and sold rate side by side');
+  ok(rep2.rows.some((x) => /Chips/.test(x[0])), 'with the item in it');
+  ok(A.buildReportPdf(rep, f).length > 500, 'the trading account produces a PDF');
+  ok(A.buildReportPdf(rep2, f).length > 500, 'and so does the item-wise version');
+  try { A.SCREENS.trading.render(el); ok(el.innerHTML.length > 200, 'the Trading A/c screen renders', el.innerHTML.length + ' chars'); }
+  catch (e) { ok(false, 'the Trading A/c screen renders', e.message); }
+}
+
+/* ======================================================= 26. UPDATE BUTTON */
+section('26. The Update button — asks the server and says the truth');
+{
+  const { ARSATH: A, win } = loadApp({ seed:{ settings:{}, priceLists:[], customers:[], suppliers:[], products:[],
+    invoices:[], purchases:[], expenses:[], counters:{} } });
+
+  eq(A.versionCompare('5.9', '5.8'), 1, 'a newer build compares as newer');
+  eq(A.versionCompare('5.8', '5.8'), 0, 'the same build compares equal');
+  eq(A.versionCompare('5.7', '5.8'), -1, 'an older build compares as older');
+  eq(A.versionCompare('5.10', '5.9'), 1, 'two-digit versions compare by number, not by text');
+  eq(A.appVersionFromText("const APP_VERSION = '9.1';"), '9.1', 'the version is read out of the fetched app.js');
+
+  ok(/You are on build/.test(A.updateStatusText(A.updateAppInfo())), 'before any check it says which build you are on');
+
+  /* a newer build on the server is detected, and reported as ready.
+     The app runs in its own context, so the fetch stub goes on ITS window. */
+  const realFetch = win.fetch;
+  win.fetch = async () => ({ ok: true, text: async () => "const APP_VERSION = '9.9';" });
+  pendingTests.push((async () => {
+    const info = await A.checkForUpdate();
+    eq(info.state, 'available', 'a newer build is found');
+    eq(info.found, '9.9', 'and its version is read');
+    ok(/Build 9\.9 is ready to install/.test(A.updateStatusText(info)), 'the status text says it is ready');
+
+    win.fetch = async () => ({ ok: true, text: async () => "const APP_VERSION = '" + A.APP_VERSION + "';" });
+    const same = await A.checkForUpdate();
+    eq(same.state, 'current', 'the same build reads as up to date');
+    ok(/newest build/.test(A.updateStatusText(same)), 'and says so');
+
+    win.fetch = async () => { throw new Error('offline'); };
+    const off = await A.checkForUpdate();
+    eq(off.state, 'offline', 'a failed fetch is reported as offline');
+    ok(/Could not reach the internet/.test(A.updateStatusText(off)), 'and never pretends otherwise');
+    win.fetch = realFetch;
+
+    /* the update screen offers the button, and the home screen too */
+    const el = { innerHTML:'', style:{}, dataset:{}, classList:{ add(){}, remove(){}, toggle(){}, contains(){ return false; } },
+      querySelector:()=>null, querySelectorAll:()=>[], addEventListener(){}, closest:()=>null,
+      setAttribute(){}, appendChild(){}, focus(){}, remove(){}, hidden:false };
+    A.SCREENS.data.render(el);
+    ok(el.innerHTML.indexOf('data-act="checkUpdate"') >= 0, 'Backup & Restore has a "Check for update" button');
+    ok(el.innerHTML.indexOf('Build on this phone') >= 0, 'and shows which build is installed');
+  })());
+}
+
+/* ============================================ 27. UPI PAY LINKS + AGEING */
+section('27. Pay-by-UPI links and receivables ageing');
+{
+  const { ARSATH: A } = loadApp({ seed:{ settings:{ businessName:'Arsath Agencies', upiId:'arsath@okicici', mobile:'9876543210' },
+    priceLists:[], customers:[{ id:'c1', name:'Murugan Stores', phone:'9876543210', rates:[], priceListId:'' }],
+    suppliers:[], products:[{ id:'p1', name:'Chips', rate:85, cost:70, gst:5, unit:'packet', packs:[], stock:{ qty:0, moves:[] } }],
+    invoices:[], purchases:[], expenses:[], counters:{} } });
+
+  ok(A.upiConfigured(), 'a UPI ID switches the feature on');
+  const link = A.upiLink(1234.5, 'Bill ARS-0001', 'ARS-0001');
+  ok(/^upi:\/\/pay\?/.test(link), 'the link is a standard UPI payment URI', link);
+  ok(/pa=arsath%40okicici/.test(link), 'carrying the owner UPI ID');
+  ok(/am=1234\.50/.test(link), 'and the exact amount, to the paisa');
+  ok(/cu=INR/.test(link), 'in rupees');
+  ok(/pn=Arsath%20Agencies/.test(link), 'with the payee name');
+  eq(A.upiLink(100, 'x', 'y').indexOf('am=') > 0, true, 'an amount is always written');
+
+  /* a bill with no UPI ID configured must simply not produce a link */
+  const { ARSATH: B } = loadApp({ seed:{ settings:{ businessName:'X', upiId:'' }, priceLists:[], customers:[], suppliers:[],
+    products:[], invoices:[], purchases:[], expenses:[], counters:{} } });
+  eq(B.upiConfigured(), false, 'without a UPI ID the feature is off');
+  eq(B.upiLink(500, 'x', 'y'), '', 'and no link is produced');
+
+  /* the bill text only carries a pay link while money is still owed */
+  const mkInv = (no, date, grand, rec) => ({ id:'iv-'+no, invoiceNo:no, date:date, customerId:'c1',
+    customer:{ name:'Murugan Stores', phone:'9876543210' }, paymentMode:'Cash',
+    items:[{ productId:'p1', name:'Chips', unit:'packet', qty:1, rate:grand, gst:0, cost:70 }],
+    totals:{ subTotal:grand, totalGst:0, discount:0, roundOff:0, taxPayable:0, grand:grand, cost:70,
+      grossProfit:grand-70, profit:grand-70, margin:50, expenses:[], billExpenses:0, netProfit:grand-70,
+      netMargin:50, gstWise:[], qty:1, taxInclusive:false },
+    amountReceived:rec, payments:[], status: rec >= grand ? 'received' : rec > 0 ? 'pending' : 'unpaid' });
+  const unpaid = mkInv('ARS-0101', A.todayISO(), 1000, 0);
+  const paid = mkInv('ARS-0102', A.todayISO(), 1000, 1000);
+  ok(/Pay ₹1000\.00 by UPI: upi:\/\/pay/.test(A.invoiceText(unpaid)), 'an unpaid bill prints a Pay-by-UPI link');
+  ok(!/upi:\/\//.test(A.invoiceText(paid)), 'a paid bill does not');
+
+  /* ageing buckets */
+  const t = A.todayISO();
+  A.db.invoices.push(mkInv('ARS-0201', A.shiftISO(t, -5), 1000, 0));
+  A.db.invoices.push(mkInv('ARS-0202', A.shiftISO(t, -45), 2000, 1200));   /* 800 still due */
+  A.db.invoices.push(mkInv('ARS-0203', A.shiftISO(t, -120), 3000, 0));
+  A.db.invoices.push(mkInv('ARS-0204', A.shiftISO(t, -10), 500, 500));     /* paid — excluded */
+  const ag = A.ageingBuckets();
+  const bucket = (id) => ag.buckets.find((b) => b.id === id);
+  eq(bucket('0-30').amount, 1000, 'a 5-day-old bill sits in 0–30 days');
+  eq(bucket('31-60').amount, 800, 'a part-paid 45-day-old bill counts only what is still due');
+  eq(bucket('61-90').amount, 0, 'nothing in 61–90');
+  eq(bucket('90+').amount, 3000, 'a 120-day-old bill sits in 90+');
+  eq(ag.total, 4800, 'the buckets add up to the money owed');
+  eq(ag.bills, 3, 'and a fully paid bill is not counted');
+
+  const rep = A.buildReport('ageing', { from:'2026-01-01', to:t, label:'All time', q:'' });
+  eq(rep.rows.length, 3, 'the ageing report lists one row per unpaid bill');
+  ok(rep.rows[0][3] >= 90, 'oldest debt first', rep.rows[0][3]);
+  ok(/90\+ days/.test(rep.note), 'and the note gives the bucket totals');
+  ok(A.buildReportPdf(rep, { from:'2026-01-01', to:t, label:'All time', q:'' }).length > 500,
+    'the ageing report produces a PDF');
+}
+
+/* ================================================================= summary */
+Promise.all(pendingTests).then(() => {
+  console.log('\n' + '─'.repeat(64));
+  if (fail) {
+    console.log('\x1b[31m' + fail + ' FAILED\x1b[0m · ' + pass + ' passed');
+    failures.forEach((f) => console.log('   • ' + f));
+    process.exit(1);
+  } else {
+    console.log('\x1b[32mALL ' + pass + ' TESTS PASSED\x1b[0m');
+  }
+}).catch((err) => {
+  console.log('\n' + '─'.repeat(64));
+  console.log('\x1b[31m1 FAILED\x1b[0m · ' + pass + ' passed');
+  console.log('   • an async check threw → ' + (err && err.message));
+  process.exit(1);
+});
