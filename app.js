@@ -11565,8 +11565,8 @@ window.addEventListener('beforeinstallprompt', (e) => { e.preventDefault(); defe
    The invoice document is deliberately excluded - a bill always prints
    as a white sheet of paper, in every skin. */
 const THEMES = [
-  { id: 'brand',   name: 'Arsath Navy',   tag: 'Default',    dark: false, swatch: ['#1E293B', '#14B8A6', '#F59E0B'],
-    note: 'The original brand look: navy, teal and gold.' },
+  { id: 'brand',   name: 'Aurora Obsidian', tag: 'Signature', dark: true,  swatch: ['#04060E', '#22D3EE', '#8B5CF6'],
+    note: 'Deep-space glass with aurora cyan, violet and gold. The default signature look.' },
   { id: 'emerald', name: 'Emerald Trade', tag: 'Calm',       dark: false, swatch: ['#0F2E24', '#10B981', '#D97706'],
     note: 'Green-forward and easy on the eyes for long shifts.' },
   { id: 'ocean',   name: 'Ocean Cyan',    tag: 'Cool',       dark: false, swatch: ['#0B2A3F', '#06B6D4', '#F59E0B'],
@@ -11595,7 +11595,7 @@ function applyTheme(id, silent) {
     try {
       const dark = t.dark || (t.id === 'auto' && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
       document.querySelectorAll('meta[name="theme-color"]').forEach((m) => {
-        m.setAttribute('content', dark ? '#080D14' : '#1E293B');
+        m.setAttribute('content', dark ? '#04060E' : '#1E293B');
       });
     } catch (e) {}
     if (!silent && db && db.settings) { db.settings.theme = t.id; saveDB(); }
